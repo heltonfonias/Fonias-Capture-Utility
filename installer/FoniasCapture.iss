@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.3.1"
+  #define AppVersion "0.4.0"
 #endif
 #ifndef PackageDir
   #define PackageDir "..\build\package"
@@ -7,9 +7,9 @@
 
 [Setup]
 AppId={{1A7E023E-35CE-4192-9FED-F7D77BED5DEA}
-AppName=Fonias Capture
+AppName=Fonias Capture Utility
 AppVersion={#AppVersion}
-AppPublisher=Fonias
+AppPublisher=Fonias Capture Utility
 AppPublisherURL=https://github.com/heltonfonias/Fonias-Capture-Utility
 DefaultDirName={commonpf64}\Fonias Capture Utility
 DisableDirPage=yes
@@ -22,6 +22,8 @@ AppMutex=Local\FoniasCaptureUtility.Controller.v1,Global\FoniasCaptureUtility.Se
 SetupIconFile=..\assets\fonias.ico
 UninstallDisplayIcon={app}\FoniasCaptureUtility.exe
 WizardStyle=modern dynamic
+WizardSmallImageFile=..\assets\installer-mark.png
+WizardSmallImageFileDynamicDark=..\assets\installer-mark.png
 CloseApplications=yes
 RestartApplications=no
 Compression=lzma2
@@ -36,25 +38,37 @@ Source: "{#PackageDir}\FoniasCameraSetup.exe"; DestDir: "{app}"; Flags: ignoreve
 Source: "{#PackageDir}\FoniasVirtualCamera.dll"; DestDir: "{app}\camera\{#AppVersion}"; Flags: onlyifdoesntexist regserver 64bit
 Source: "{#PackageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\Microsoft-DirectShow-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageDir}\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{commonprograms}\Fonias Capture.lnk"
 
 [Icons]
-Name: "{commonprograms}\Fonias Capture"; Filename: "{app}\FoniasCaptureUtility.exe"; WorkingDir: "{app}"
+Name: "{commonprograms}\Fonias Capture Utility"; Filename: "{app}\FoniasCaptureUtility.exe"; WorkingDir: "{app}"
 
 [Registry]
 Root: HKLM; Subkey: "Software\Fonias Capture Utility"; ValueName: "DriverModule"; ValueType: string; ValueData: "{app}\camera\{#AppVersion}\FoniasVirtualCamera.dll"; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\FoniasCaptureUtility.exe"; Description: "Open Fonias Capture"; Flags: postinstall nowait skipifsilent runasoriginaluser
+Filename: "{app}\FoniasCaptureUtility.exe"; Description: "Open Fonias Capture Utility"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [Code]
-procedure CurUninstallStepChanged(Step: TUninstallStep);
+procedure RemoveStartupEntry(Name: String);
 var
   Startup: String;
 begin
-  if (Step = usUninstall) and
-    RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Fonias Capture', Startup) and
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', Name, Startup) and
     (CompareText(Startup, '"' + ExpandConstant('{app}\FoniasCaptureUtility.exe') + '"') = 0) then
   begin
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Fonias Capture');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', Name);
+  end;
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+begin
+  if Step = usUninstall then
+  begin
+    RemoveStartupEntry('Fonias Capture Utility');
+    RemoveStartupEntry('Fonias Capture');
   end;
 end;

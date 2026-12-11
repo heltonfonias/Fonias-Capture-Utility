@@ -52,6 +52,17 @@ std::wstring ReadString(const wchar_t* name) {
     return value;
 }
 
+HRESULT DeleteStartupValue(const wchar_t* name) {
+    HKEY key{};
+    LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, StartupKey, 0, KEY_SET_VALUE, &key);
+    if (result == ERROR_SUCCESS) {
+        result = RegDeleteValueW(key, name);
+        if (result == ERROR_SUCCESS) result = RegFlushKey(key);
+        RegCloseKey(key);
+    }
+    return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(result);
+}
+
 }
 
 bool ValidMode(VideoMode mode) {
@@ -197,28 +208,55 @@ HRESULT SavePreviewEnabled(bool enabled) {
     return SetPreference(L"PreviewEnabled", REG_DWORD, &value, sizeof(value));
 }
 
+bool KeepInTray() {
+    DWORD enabled{};
+    DWORD bytes = sizeof(enabled);
+    RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"KeepInTray", RRF_RT_REG_DWORD, nullptr, &enabled, &bytes);
+    return enabled != 0;
+}
+
+HRESULT SaveKeepInTray(bool enabled) {
+    const DWORD value = enabled;
+    return SetPreference(L"KeepInTray", REG_DWORD, &value, sizeof(value));
+}
+
 bool StartWithWindows() {
-    return RegGetValueW(HKEY_CURRENT_USER, StartupKey, StartupName, RRF_RT_REG_SZ,
-        nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    for (const auto name : {ProductName, LegacyStartupName}) {
+        if (RegGetValueW(HKEY_CURRENT_USER, StartupKey, name, RRF_RT_REG_SZ,
+            nullptr, nullptr, nullptr) == ERROR_SUCCESS) return true;
+    }
+    return false;
 }
 
 HRESULT SaveStartWithWindows(bool enabled) {
     if (!enabled) {
-        HKEY key{};
-        LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, StartupKey, 0, KEY_SET_VALUE, &key);
-        if (result == ERROR_SUCCESS) {
-            result = RegDeleteValueW(key, StartupName);
-            if (result == ERROR_SUCCESS) result = RegFlushKey(key);
-            RegCloseKey(key);
-        }
-        return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(result);
+        const HRESULT result = DeleteStartupValue(ProductName);
+        return SUCCEEDED(result) ? DeleteStartupValue(LegacyStartupName) : result;
     }
     wchar_t executable[32768];
     const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
     if (!length || length == ARRAYSIZE(executable)) return HRESULT_FROM_WIN32(GetLastError());
     const auto command = L"\"" + std::wstring(executable, length) + L"\"";
-    return SetUserValue(StartupKey, StartupName, REG_SZ, command.c_str(),
+    const HRESULT result = SetUserValue(StartupKey, ProductName, REG_SZ, command.c_str(),
         static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)), true);
+    return SUCCEEDED(result) ? DeleteStartupValue(LegacyStartupName) : result;
+}
+
+void MigrateStartupName() {
+    DWORD bytes{};
+    if (RegGetValueW(HKEY_CURRENT_USER, StartupKey, LegacyStartupName, RRF_RT_REG_SZ,
+        nullptr, nullptr, &bytes) != ERROR_SUCCESS || !bytes || bytes > 32768 * sizeof(wchar_t)) return;
+    if (RegGetValueW(HKEY_CURRENT_USER, StartupKey, ProductName, RRF_RT_REG_SZ,
+        nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+        DeleteStartupValue(LegacyStartupName);
+        return;
+    }
+    std::wstring command(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, StartupKey, LegacyStartupName, RRF_RT_REG_SZ,
+        nullptr, command.data(), &bytes) == ERROR_SUCCESS &&
+        SUCCEEDED(SetUserValue(StartupKey, ProductName, REG_SZ, command.data(), bytes, true))) {
+        DeleteStartupValue(LegacyStartupName);
+    }
 }
 
 }

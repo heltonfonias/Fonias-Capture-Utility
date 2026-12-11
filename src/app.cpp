@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "workspace_theme.h"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -15,23 +16,31 @@
 #include <tuple>
 
 using namespace fonias;
+using namespace fonias::theme;
 
 namespace {
 
 constexpr wchar_t WindowClass[] = L"FoniasCaptureUtility.Window";
-constexpr COLORREF Background = RGB(15, 12, 23);
-constexpr COLORREF Panel = RGB(24, 20, 35);
-constexpr COLORREF Border = RGB(58, 47, 74);
-constexpr COLORREF Field = RGB(34, 28, 49);
-constexpr COLORREF Foreground = RGB(250, 245, 255);
-constexpr COLORREF Muted = RGB(184, 170, 205);
-constexpr COLORREF Lilac = RGB(201, 169, 255);
-constexpr COLORREF Pink = RGB(249, 143, 208);
-constexpr COLORREF Live = RGB(127, 231, 188);
-constexpr COLORREF Warning = RGB(255, 197, 136);
+constexpr UINT TrayMessage = WM_APP + 1;
+constexpr UINT TrayIconId = 1;
 enum ControlId { CameraList = 100, AddCamera, Refresh, Setup, RunFeed, SourceChoice, ResolutionChoice, RateChoice, FormatChoice,
-    Rename, TogglePreview, ToggleStartup };
+    Rename, TogglePreview, ToggleStartup, CameraChoice, NavOverview, NavSources, NavCameras, NavSettings,
+    ToggleTray, TrayOpen, TrayExit };
 enum Font { Title, Heading, Body, Small, Strong };
+enum class Page { Overview, Sources, Cameras, Settings };
+
+struct PageLabel {
+    const wchar_t* name;
+    const wchar_t* description;
+    int icon;
+};
+
+constexpr PageLabel Pages[] = {
+    {L"Overview", L"Manage your virtual cameras in one place.", BRAND_WINDOW},
+    {L"Video sources", L"Select a source and choose how to capture it.", BRAND_SOURCES},
+    {L"Virtual cameras", L"Add, rename, and control the cameras your apps see.", BRAND_VIRTUAL_CAMERA},
+    {L"Settings", L"Manage preview, startup, and Windows camera setup.", BRAND_SETTINGS},
+};
 
 struct Feed {
     explicit Feed(Channel channel) : route(channel), reader(channel), saved(ReadCameraSettings(channel)),
@@ -65,7 +74,7 @@ Badge StatusBadge(CaptureState state) {
     case CaptureState::Opening: return {L"Opening", Warning};
     case CaptureState::Waiting: return {L"Retrying", Warning};
     case CaptureState::Stopping: return {L"Stopping", Muted};
-    default: return {L"Standby", Muted};
+    default: return {L"Inactive", Muted};
     }
 }
 
@@ -127,11 +136,43 @@ std::wstring QuoteArgument(const std::wstring& value) {
 
 INT_PTR CALLBACK RenameDialog(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
+        const BOOL dark = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         auto* name = reinterpret_cast<std::wstring*>(lparam);
         SetWindowLongPtrW(hwnd, DWLP_USER, lparam);
         SetDlgItemTextW(hwnd, 103, name->c_str());
         SendDlgItemMessageW(hwnd, 103, EM_LIMITTEXT, MaxCameraName, 0);
         SendDlgItemMessageW(hwnd, 103, EM_SETSEL, 0, -1);
+        SendMessageW(hwnd, DM_SETDEFID, IDOK, 0);
+        return TRUE;
+    }
+    if (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT) {
+        auto dc = reinterpret_cast<HDC>(wparam);
+        const auto color = message == WM_CTLCOLOREDIT ? Field : Panel;
+        SetBkColor(dc, color);
+        SetTextColor(dc, Foreground);
+        SetDCBrushColor(dc, color);
+        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+    }
+    if (message == WM_DRAWITEM) {
+        const auto& button = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+        auto rect = button.rcItem;
+        Fill(button.hDC, rect, Panel);
+        const bool save = button.CtlID == IDOK;
+        if (save) GradientButton(button.hDC, rect, 8);
+        else Rounded(button.hDC, rect, 8, Field, Border);
+        wchar_t caption[40];
+        GetWindowTextW(button.hwndItem, caption, ARRAYSIZE(caption));
+        const auto font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+        const auto old = font ? SelectObject(button.hDC, font) : nullptr;
+        SetBkMode(button.hDC, TRANSPARENT);
+        SetTextColor(button.hDC, save ? Preview : Foreground);
+        DrawTextW(button.hDC, caption, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (old) SelectObject(button.hDC, old);
+        if (button.itemState & ODS_FOCUS) {
+            InflateRect(&rect, -4, -4);
+            DrawFocusRect(button.hDC, &rect);
+        }
         return TRUE;
     }
     if (message != WM_COMMAND) return FALSE;
@@ -182,7 +223,7 @@ std::wstring ItemText(HWND control, UINT index) {
 
 class App {
 public:
-    explicit App(HINSTANCE instance) : instance_(instance) {}
+    explicit App(HINSTANCE instance) : instance_(instance), brand_(instance) {}
     ~App();
     bool Create(int show);
     int Run();
@@ -200,6 +241,13 @@ private:
     void CreateControls();
     void MakeResources();
     void Layout();
+    void ShowPage(Page page);
+    bool ShowSetup() const { return !Ready() && page_ != Page::Sources; }
+    bool AddTrayIcon();
+    void RemoveTrayIcon();
+    void ShowFromTray();
+    void TrayEvent(UINT message);
+    void BeginExit();
     void RefreshRegistration();
     void LoadDevices();
     void LoadSourceChoice();
@@ -222,24 +270,32 @@ private:
     CaptureStatus Status(const Feed& feed) const;
     void Tick();
     void TickPreview();
+    void ReleasePreview();
     void UpdateControls();
     void DrawTextLine(HDC dc, RECT rect, Font font, const std::wstring& text, COLORREF color, UINT align = DT_LEFT) const;
     void DrawCombo(HWND hwnd, HDC dc);
     void DrawControl(const DRAWITEMSTRUCT& item);
     void Paint();
     void Render(HDC dc, RECT client);
-    void RenderFeed(HDC dc);
+    void RenderOverview(HDC dc);
+    void RenderSources(HDC dc);
+    void RenderCameras(HDC dc);
+    void RenderSettings(HDC dc);
+    void RenderOutput(HDC dc, bool picker);
+    std::wstring FeedDetail(const Feed& feed) const;
     void DrawPreview(HDC dc, CaptureStatus status);
 
     HINSTANCE instance_;
+    BrandAssets brand_;
     HWND hwnd_{}, refresh_{}, list_{}, add_{}, action_{}, setup_{};
-    HWND rename_{}, previewToggle_{}, startupToggle_{};
+    HWND rename_{}, previewToggle_{}, startupToggle_{}, trayToggle_{}, cameraPicker_{};
     std::array<HWND, 4> combos_{}, labels_{};
-    HICON logo_{};
+    std::array<HWND, std::size(Pages)> navigation_{};
     HANDLE setupProcess_{};
     UINT dpi_{96};
+    UINT taskbarCreated_{};
     std::array<HFONT, 5> fonts_{};
-    RECT side_{}, main_{}, previewRect_{};
+    RECT side_{}, main_{}, primary_{}, secondary_{}, previewRect_{};
     std::vector<std::unique_ptr<Feed>> feeds_;
     std::vector<InputSession> sessions_;
     std::vector<Device> devices_;
@@ -259,12 +315,14 @@ private:
     ULONGLONG lastDeviceCheck_{};
     bool closing_{};
     bool showPreview_{PreviewEnabled()};
+    bool keepInTray_{KeepInTray()};
+    bool trayIconVisible_{};
     bool previewTimer_{};
+    Page page_{Page::Overview};
 };
 
 App::~App() {
     for (auto font : fonts_) if (font) DeleteObject(font);
-    if (logo_) DestroyIcon(logo_);
     if (setupProcess_) CloseHandle(setupProcess_);
 }
 
@@ -277,11 +335,12 @@ bool App::Create(int show) {
     window.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(101));
     window.lpszClassName = WindowClass;
     if (!RegisterClassExW(&window)) return false;
+    taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     dpi_ = GetDpiForSystem();
     constexpr DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-    RECT rect{0, 0, S(1120), S(718)};
+    RECT rect{0, 0, S(1280), S(770)};
     AdjustWindowRectExForDpi(&rect, style, FALSE, 0, dpi_);
-    hwnd_ = CreateWindowExW(0, WindowClass, L"Fonias Capture Utility", style, CW_USEDEFAULT, CW_USEDEFAULT,
+    hwnd_ = CreateWindowExW(0, WindowClass, ProductName, style, CW_USEDEFAULT, CW_USEDEFAULT,
         rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance_, this);
     if (!hwnd_) return false;
     const BOOL dark = TRUE;
@@ -336,12 +395,18 @@ LRESULT CALLBACK App::ComboProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM l
 }
 
 LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
+    if (taskbarCreated_ && message == taskbarCreated_) {
+        trayIconVisible_ = false;
+        if (keepInTray_ && !closing_) AddTrayIcon();
+        return 0;
+    }
     switch (message) {
     case WM_CREATE:
         CreateControls();
         RefreshRegistration();
         LoadDevices();
         SetTimer(hwnd_, 1, 120, nullptr);
+        if (keepInTray_) AddTrayIcon();
         return 0;
     case WM_DPICHANGED: {
         dpi_ = HIWORD(wparam);
@@ -352,7 +417,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     case WM_GETMINMAXINFO: {
-        RECT client{0, 0, S(895), S(655)};
+        RECT client{0, 0, S(960), S(640)};
         AdjustWindowRectExForDpi(&client, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi_);
         auto& size = reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize;
         size = {client.right - client.left, client.bottom - client.top};
@@ -385,6 +450,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
     }
     case WM_DRAWITEM: DrawControl(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam)); return TRUE;
     case WM_COMMAND: Command(LOWORD(wparam), HIWORD(wparam)); return 0;
+    case TrayMessage: TrayEvent(LOWORD(lparam)); return 0;
     case WM_TIMER:
         if (wparam == 2) {
             KillTimer(hwnd_, 2);
@@ -393,12 +459,17 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         else Tick();
         return 0;
     case WM_CLOSE:
-        closing_ = true;
-        for (auto& feed : feeds_) feed->route.SetSource(0);
-        for (auto& session : sessions_) session.capture->Stop();
-        Tick();
+        if (!closing_ && keepInTray_ && AddTrayIcon()) {
+            ShowWindow(hwnd_, SW_HIDE);
+            ReleasePreview();
+            Tick();
+        } else BeginExit();
+        return 0;
+    case WM_ENDSESSION:
+        if (wparam) BeginExit();
         return 0;
     case WM_DESTROY:
+        RemoveTrayIcon();
         KillTimer(hwnd_, 1);
         KillTimer(hwnd_, 3);
         PostQuitMessage(0);
@@ -418,20 +489,24 @@ void AddCombo(HWND combo, const std::wstring& text, LPARAM data = 0) {
 }
 
 void App::CreateControls() {
+    for (unsigned i = 0; i < navigation_.size(); ++i) navigation_[i] = Button(Pages[i].name, NavOverview + i);
     refresh_ = Button(L"Refresh inputs", Refresh);
     previewToggle_ = Button(showPreview_ ? L"Hide preview" : L"Show preview", TogglePreview);
     list_ = Control(WC_LISTBOXW, L"Virtual cameras", LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT |
         LBS_NOTIFY | WS_TABSTOP | WS_VSCROLL, CameraList);
     add_ = Button(L"+  Add camera", AddCamera);
-    startupToggle_ = Button(StartWithWindows() ? L"Start with Windows  ·  On" : L"Start with Windows  ·  Off", ToggleStartup);
-    const wchar_t* labels[] = {L"&Capture device", L"&Resolution", L"Frame ra&te", L"Pixel &format"};
+    startupToggle_ = Button(StartWithWindows() ? L"On" : L"Off", ToggleStartup);
+    trayToggle_ = Button(keepInTray_ ? L"On" : L"Off", ToggleTray);
+    const DWORD comboStyle = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP;
+    cameraPicker_ = Control(WC_COMBOBOXW, L"", comboStyle, CameraChoice);
+    SetWindowSubclass(cameraPicker_, ComboProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    const wchar_t* labels[] = {L"&Video source", L"&Resolution", L"Frame ra&te", L"Pixel &format"};
     for (unsigned i = 0; i < labels_.size(); ++i) {
         labels_[i] = Control(WC_STATICW, labels[i], SS_LEFT, 0);
-        combos_[i] = Control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS |
-            WS_VSCROLL | WS_TABSTOP, SourceChoice + i);
+        combos_[i] = Control(WC_COMBOBOXW, L"", comboStyle, SourceChoice + i);
         SetWindowSubclass(combos_[i], ComboProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
-    action_ = Button(L"Start feed", RunFeed);
+    action_ = Button(L"Start camera", RunFeed);
     rename_ = Button(L"Rename", Rename);
     setup_ = Button(L"Install virtual cameras", Setup);
     MakeResources();
@@ -440,51 +515,170 @@ void App::CreateControls() {
 
 void App::MakeResources() {
     for (auto font : fonts_) if (font) DeleteObject(font);
-    if (logo_) DestroyIcon(logo_);
-    logo_ = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(101), IMAGE_ICON, S(68), S(68), LR_DEFAULTCOLOR));
-    const int sizes[] = {38, 26, 15, 13, 15};
+    const int sizes[] = {36, 22, 15, 13, 15};
     const int weights[] = {FW_BOLD, FW_SEMIBOLD, FW_NORMAL, FW_NORMAL, FW_SEMIBOLD};
     for (unsigned i = 0; i < fonts_.size(); ++i) {
         fonts_[i] = CreateFontW(-S(sizes[i]), 0, 0, 0, weights[i], FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+            brand_.FontFace(i == Title, i == Heading || i == Strong));
     }
     for (unsigned i = 0; i < combos_.size(); ++i) {
         SendMessageW(combos_[i], WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
-        SendMessageW(labels_[i], WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Small]), TRUE);
+        SendMessageW(labels_[i], WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
         SendMessageW(combos_[i], CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(37));
         SendMessageW(combos_[i], CB_SETITEMHEIGHT, 0, S(35));
     }
+    SendMessageW(cameraPicker_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
+    SendMessageW(cameraPicker_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(37));
+    SendMessageW(cameraPicker_, CB_SETITEMHEIGHT, 0, S(36));
     SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
-    SendMessageW(list_, LB_SETITEMHEIGHT, 0, S(48));
+    SendMessageW(list_, LB_SETITEMHEIGHT, 0, S(60));
 }
 
 void App::Layout() {
     RECT client{};
     GetClientRect(hwnd_, &client);
-    const int margin = S(27), top = S(113), bottom = client.bottom - S(83), sidebar = S(242);
-    side_ = {margin, top, margin + sidebar, bottom};
-    main_ = {side_.right + S(17), top, client.right - margin, bottom};
-    MoveWindow(refresh_, client.right - margin - S(140), S(41), S(140), S(36), TRUE);
-    MoveWindow(previewToggle_, client.right - margin - S(286), S(41), S(132), S(36), TRUE);
-    MoveWindow(list_, side_.left + S(10), top + S(60), sidebar - S(20), bottom - top - S(164), TRUE);
-    MoveWindow(add_, side_.left + S(15), bottom - S(49), sidebar - S(30), S(35), TRUE);
-    MoveWindow(startupToggle_, side_.left + S(15), bottom - S(91), sidebar - S(30), S(34), TRUE);
-    MoveWindow(setup_, main_.right - S(190), bottom + S(22), S(190), S(36), TRUE);
-    const int left = main_.left + S(21), right = main_.right - S(21);
-    MoveWindow(rename_, right - S(185), top + S(20), S(78), S(27), TRUE);
-    previewRect_ = {left, top + S(76), right, bottom - S(194)};
-    const int sourceTop = bottom - S(181);
-    MoveWindow(labels_[0], left, sourceTop, right - left, S(20), TRUE);
-    MoveWindow(combos_[0], left, sourceTop + S(21), right - left, S(235), TRUE);
-    const int fieldsTop = bottom - S(112), gap = S(13), width = (right - left - gap * 2) / 3;
-    for (int i = 1; i <= 3; ++i) {
-        const int x = left + (i - 1) * (width + gap);
-        const int end = i == 3 ? right : x + width;
-        MoveWindow(labels_[i], x, fieldsTop, end - x, S(20), TRUE);
-        MoveWindow(combos_[i], x, fieldsTop + S(21), end - x, S(235), TRUE);
+    const int top = S(132), bottom = client.bottom - S(65);
+    side_ = {0, 0, S(248), client.bottom};
+    main_ = {side_.right + S(34), top, client.right - S(29), bottom};
+    const int rightWidth = std::clamp<int>((main_.right - main_.left) / 3, S(245), S(310));
+    primary_ = {main_.left, top, main_.right - rightWidth - S(17), bottom};
+    secondary_ = {main_.right - rightWidth, top, main_.right, bottom};
+    for (int i = 0; i < std::ssize(navigation_); ++i) {
+        MoveWindow(navigation_[i], S(16), S(121 + i * 58), side_.right - S(32), S(48), TRUE);
     }
-    MoveWindow(action_, right - S(145), bottom - S(45), S(145), S(32), TRUE);
+
+    const bool overview = page_ == Page::Overview;
+    const bool sources = page_ == Page::Sources;
+    const bool cameras = page_ == Page::Cameras;
+    const bool settings = page_ == Page::Settings;
+    const auto visible = [](HWND control, bool show) { ShowWindow(control, show ? SW_SHOWNA : SW_HIDE); };
+    visible(refresh_, sources);
+    visible(list_, cameras);
+    visible(add_, cameras);
+    visible(rename_, cameras);
+    visible(startupToggle_, settings);
+    visible(trayToggle_, settings);
+    visible(previewToggle_, overview || settings);
+    visible(cameraPicker_, overview || sources);
+    visible(action_, overview || cameras);
+    visible(setup_, ShowSetup());
+    for (unsigned i = 0; i < combos_.size(); ++i) {
+        visible(combos_[i], sources || (overview && i == 0));
+        visible(labels_[i], sources || (overview && i == 0));
+    }
+
+    const int inset = S(21);
+    const int left = primary_.left + inset, right = primary_.right - inset;
+    const int outputLeft = secondary_.left + inset, outputRight = secondary_.right - inset;
+    if (overview) {
+        previewRect_ = {left, top + S(65), right, bottom - S(84)};
+        MoveWindow(previewToggle_, right - S(131), top + S(18), S(131), S(31), TRUE);
+        MoveWindow(labels_[0], left, bottom - S(60), S(120), S(40), TRUE);
+        MoveWindow(combos_[0], left + S(122), bottom - S(64), right - left - S(122), S(235), TRUE);
+        MoveWindow(cameraPicker_, outputLeft, top + S(149), outputRight - outputLeft, S(235), TRUE);
+    }
+    if (sources) {
+        primary_.bottom = secondary_.bottom = std::min(bottom, top + S(365));
+        MoveWindow(refresh_, main_.right - S(143), S(47), S(143), S(37), TRUE);
+        MoveWindow(cameraPicker_, outputLeft, top + S(92), outputRight - outputLeft, S(235), TRUE);
+        MoveWindow(labels_[0], left, top + S(72), right - left, S(19), TRUE);
+        MoveWindow(combos_[0], left, top + S(96), right - left, S(235), TRUE);
+        const int width = (right - left - S(16)) / 2;
+        for (int i = 1; i <= 3; ++i) {
+            const int x = i == 2 ? left + width + S(16) : left;
+            const int y = top + S(i == 3 ? 228 : 150);
+            MoveWindow(labels_[i], x, y, width, S(20), TRUE);
+            MoveWindow(combos_[i], x, y + S(24), width, S(235), TRUE);
+        }
+    }
+    if (cameras) {
+        MoveWindow(add_, main_.right - S(142), S(47), S(142), S(37), TRUE);
+        MoveWindow(list_, left, top + S(66), right - left, bottom - top - S(89), TRUE);
+        MoveWindow(rename_, outputLeft, top + S(250), outputRight - outputLeft, S(36), TRUE);
+    }
+    if (overview || cameras) {
+        MoveWindow(action_, outputLeft, top + S(202), outputRight - outputLeft, S(40), TRUE);
+        MoveWindow(setup_, outputLeft, bottom - S(57), outputRight - outputLeft, S(36), TRUE);
+    }
+    if (settings) {
+        primary_ = {main_.left, top, std::min<LONG>(main_.right, main_.left + S(855)), top + S(411)};
+        const int edge = primary_.right - inset;
+        MoveWindow(previewToggle_, edge - S(145), top + S(87), S(145), S(36), TRUE);
+        MoveWindow(startupToggle_, edge - S(86), top + S(167), S(86), S(36), TRUE);
+        MoveWindow(trayToggle_, edge - S(86), top + S(247), S(86), S(36), TRUE);
+        MoveWindow(setup_, edge - S(196), top + S(327), S(196), S(36), TRUE);
+    }
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::ShowPage(Page page) {
+    if (page_ == page) return;
+    if (page_ == Page::Overview) ReleasePreview();
+    page_ = page;
+    Layout();
+    for (const auto button : navigation_) InvalidateRect(button, nullptr, FALSE);
+}
+
+bool App::AddTrayIcon() {
+    if (trayIconVisible_) return true;
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = hwnd_;
+    icon.uID = TrayIconId;
+    icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    icon.uCallbackMessage = TrayMessage;
+    icon.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(101));
+    wcscpy_s(icon.szTip, ProductName);
+    if (!Shell_NotifyIconW(NIM_ADD, &icon)) return false;
+    icon.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &icon);
+    trayIconVisible_ = true;
+    return true;
+}
+
+void App::RemoveTrayIcon() {
+    if (!trayIconVisible_) return;
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = hwnd_;
+    icon.uID = TrayIconId;
+    Shell_NotifyIconW(NIM_DELETE, &icon);
+    trayIconVisible_ = false;
+}
+
+void App::ShowFromTray() {
+    ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd_);
+}
+
+void App::TrayEvent(UINT message) {
+    if (message == WM_CONTEXTMENU || message == WM_RBUTTONUP) {
+        const auto menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, TrayOpen, L"Open Fonias Capture Utility");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, TrayExit, L"Exit");
+        SetMenuDefaultItem(menu, TrayOpen, FALSE);
+        POINT pointer{};
+        GetCursorPos(&pointer);
+        SetForegroundWindow(hwnd_);
+        const auto selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pointer.x, pointer.y, 0, hwnd_, nullptr);
+        DestroyMenu(menu);
+        PostMessageW(hwnd_, WM_NULL, 0, 0);
+        Command(selected, BN_CLICKED);
+    } else if (message == NIN_SELECT || message == NIN_KEYSELECT || message == WM_LBUTTONDBLCLK) {
+        ShowFromTray();
+    }
+}
+
+void App::BeginExit() {
+    if (closing_) return;
+    closing_ = true;
+    RemoveTrayIcon();
+    for (auto& feed : feeds_) feed->route.SetSource(0);
+    for (auto& session : sessions_) session.capture->Stop();
+    Tick();
 }
 
 void App::RefreshRegistration() {
@@ -495,6 +689,7 @@ void App::RefreshRegistration() {
         feeds_.push_back(std::make_unique<Feed>(channel));
         const auto& name = feeds_.back()->name;
         SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+        AddCombo(cameraPicker_, name);
     }
     if (setupProcess_ && WaitForSingleObject(setupProcess_, 0) == WAIT_OBJECT_0) {
         CloseHandle(setupProcess_);
@@ -505,8 +700,11 @@ void App::RefreshRegistration() {
             feeds_[channel]->name = std::move(name);
             SendMessageW(list_, LB_DELETESTRING, channel, 0);
             SendMessageW(list_, LB_INSERTSTRING, channel, reinterpret_cast<LPARAM>(feeds_[channel]->name.c_str()));
+            SendMessageW(cameraPicker_, CB_DELETESTRING, channel, 0);
+            SendMessageW(cameraPicker_, CB_INSERTSTRING, channel, reinterpret_cast<LPARAM>(feeds_[channel]->name.c_str()));
         }
         SendMessageW(list_, LB_SETCURSEL, selected_, 0);
+        SendMessageW(cameraPicker_, CB_SETCURSEL, selected_, 0);
         if (requestedCamera_ < installed && protocol == CameraProtocol) SelectFeed(requestedCamera_);
         requestedCamera_ = MaxCameraCount;
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -516,7 +714,7 @@ void App::RefreshRegistration() {
     installed_ = installed;
     protocol_ = protocol;
     if (SendMessageW(list_, LB_GETCURSEL, 0, 0) == LB_ERR) SelectFeed(0);
-    ShowWindow(setup_, Ready() ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(setup_, ShowSetup() ? SW_SHOWNA : SW_HIDE);
     EnableWindow(setup_, !setupProcess_ && !closing_);
     SetCaption(setup_, installed_ ? L"Update virtual cameras" : L"Install virtual cameras");
     EnableWindow(add_, Ready() && installed_ < MaxCameraCount && !setupProcess_ && !closing_);
@@ -662,6 +860,7 @@ void App::SelectFeed(Channel channel) {
     selected_ = channel;
     const auto& profile = Selected().saved.profile;
     SendMessageW(list_, LB_SETCURSEL, channel, 0);
+    SendMessageW(cameraPicker_, CB_SETCURSEL, channel, 0);
     LoadSourceChoice();
     LoadModeChoices();
     SendMessageW(combos_[3], CB_SETCURSEL, std::ranges::find(Formats, profile.format) - std::begin(Formats), 0);
@@ -712,8 +911,24 @@ void App::Command(int id, int event) {
         const auto selection = SendMessageW(list_, LB_GETCURSEL, 0, 0);
         if (selection != LB_ERR) SelectFeed(static_cast<Channel>(selection));
     }
+    if (id == CameraChoice && event == CBN_SELCHANGE) {
+        const auto selection = SendMessageW(cameraPicker_, CB_GETCURSEL, 0, 0);
+        if (selection != CB_ERR) SelectFeed(static_cast<Channel>(selection));
+    }
     if (id >= SourceChoice && id <= FormatChoice && event == CBN_SELCHANGE) SaveChoice(id);
     if (event != BN_CLICKED) return;
+    if (id == TrayOpen) {
+        ShowFromTray();
+        return;
+    }
+    if (id == TrayExit) {
+        BeginExit();
+        return;
+    }
+    if (id >= NavOverview && id <= NavSettings) {
+        ShowPage(static_cast<Page>(id - NavOverview));
+        return;
+    }
     if (id == Refresh) LoadDevices();
     if (id == Setup && !Ready()) OpenSetup(std::max(DefaultCameraCount, installed_), false);
     if (id == AddCamera && Ready() && installed_ < MaxCameraCount) OpenSetup(installed_ + 1, true);
@@ -723,19 +938,25 @@ void App::Command(int id, int event) {
         if (SUCCEEDED(saved)) {
             showPreview_ = !showPreview_;
             SetCaption(previewToggle_, showPreview_ ? L"Hide preview" : L"Show preview");
-            if (!showPreview_) {
-                Selected().reader.Close();
-                frame_ = {};
-                std::vector<DWORD>().swap(preview_);
-            }
+            if (!showPreview_) ReleasePreview();
         } else Selected().error = saved;
         InvalidateRect(hwnd_, &main_, FALSE);
     }
     if (id == ToggleStartup) {
         const bool enable = !StartWithWindows();
         const HRESULT saved = SaveStartWithWindows(enable);
-        if (SUCCEEDED(saved)) SetCaption(startupToggle_, enable ? L"Start with Windows  ·  On" : L"Start with Windows  ·  Off");
+        if (SUCCEEDED(saved)) SetCaption(startupToggle_, enable ? L"On" : L"Off");
         else Selected().error = saved;
+        InvalidateRect(hwnd_, &main_, FALSE);
+    }
+    if (id == ToggleTray) {
+        const HRESULT saved = SaveKeepInTray(!keepInTray_);
+        if (SUCCEEDED(saved)) {
+            keepInTray_ = !keepInTray_;
+            SetCaption(trayToggle_, keepInTray_ ? L"On" : L"Off");
+            if (keepInTray_) AddTrayIcon();
+            else RemoveTrayIcon();
+        } else Selected().error = saved;
         InvalidateRect(hwnd_, &main_, FALSE);
     }
     if (id == RunFeed) {
@@ -784,7 +1005,7 @@ void App::LaunchSetup(const std::wstring& parameters) {
         EnableWindow(add_, FALSE);
         EnableWindow(rename_, FALSE);
     } else if (GetLastError() != ERROR_CANCELLED) {
-        MessageBoxW(hwnd_, L"Run the Fonias installer again to repair camera setup.",
+        MessageBoxW(hwnd_, L"Run the Fonias Capture Utility installer again to repair camera setup.",
             L"Camera setup", MB_OK | MB_ICONINFORMATION);
     }
 }
@@ -896,7 +1117,8 @@ void App::Tick() {
         sidebar = true;
         if (item.get() == &feed) redraw = true;
     }
-    const bool previewWanted = showPreview_ && !closing_ && !IsIconic(hwnd_) && Status(feed).state == CaptureState::Live;
+    const bool previewWanted = page_ == Page::Overview && showPreview_ && !closing_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
+        Status(feed).state == CaptureState::Live;
     if (previewWanted && !previewTimer_) previewTimer_ = SetTimer(hwnd_, 3, 33, nullptr) != 0;
     if (!previewWanted && previewTimer_) {
         KillTimer(hwnd_, 3);
@@ -914,7 +1136,8 @@ void App::Tick() {
 
 void App::TickPreview() {
     auto& feed = Selected();
-    if (!showPreview_ || closing_ || IsIconic(hwnd_) || Status(feed).state != CaptureState::Live || !feed.reader.Read(frame_)) return;
+    if (page_ != Page::Overview || !showPreview_ || closing_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) ||
+        Status(feed).state != CaptureState::Live || !feed.reader.Read(frame_)) return;
     const int roomWidth = previewRect_.right - previewRect_.left - 4;
     const int roomHeight = previewRect_.bottom - previewRect_.top - 4;
     const auto [width, height] = frame_.size;
@@ -923,6 +1146,12 @@ void App::TickPreview() {
     previewSize_ = {std::max(1, int(width * fit)), std::max(1, int(height * fit))};
     MakePreview(frame_, previewSize_, preview_);
     InvalidateRect(hwnd_, &previewRect_, FALSE);
+}
+
+void App::ReleasePreview() {
+    Selected().reader.Close();
+    frame_ = {};
+    std::vector<DWORD>().swap(preview_);
 }
 
 void App::UpdateControls() {
@@ -935,7 +1164,7 @@ void App::UpdateControls() {
     const bool waiting = AwaitingInput(feed);
     EnableWindow(action_, !closing_ && (active ? state != CaptureState::Stopping : canStart || waiting));
     SetCaption(action_, state == CaptureState::Stopping ? L"Stopping…" :
-        active ? L"Stop feed" : waiting ? L"Cancel resume" : L"Start feed");
+        active ? L"Stop camera" : waiting ? L"Cancel resume" : L"Start camera");
 }
 
 void App::DrawTextLine(HDC dc, RECT rect, Font font, const std::wstring& text, COLORREF color, UINT align) const {
@@ -952,7 +1181,7 @@ void App::DrawCombo(HWND hwnd, HDC dc) {
     GetClientRect(hwnd, &rect);
     const bool enabled = IsWindowEnabled(hwnd);
     Fill(dc, rect, Panel);
-    Rounded(dc, rect, S(9), enabled ? Field : Panel, GetFocus() == hwnd ? Lilac : Border);
+    Rounded(dc, rect, S(9), enabled ? Field : Panel, GetFocus() == hwnd ? Cyan : Border);
     const auto index = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
     if (index != CB_ERR) {
         DrawTextLine(dc, {rect.left + S(11), rect.top, rect.right - S(34), rect.bottom}, Body,
@@ -960,7 +1189,7 @@ void App::DrawCombo(HWND hwnd, HDC dc) {
     }
     const int x = rect.right - S(18), y = (rect.top + rect.bottom) / 2;
     const auto pen = SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCPenColor(dc, enabled ? Lilac : Muted);
+    SetDCPenColor(dc, Muted);
     MoveToEx(dc, x - S(4), y - S(2), nullptr);
     LineTo(dc, x, y + S(2));
     LineTo(dc, x + S(5), y - S(3));
@@ -972,34 +1201,62 @@ void App::DrawControl(const DRAWITEMSTRUCT& item) {
     const bool selected = (item.itemState & ODS_SELECTED) != 0;
     const bool focused = (item.itemState & ODS_FOCUS) != 0;
     const bool enabled = (item.itemState & ODS_DISABLED) == 0;
-    if (item.CtlType == ODT_LISTBOX) {
+    if (item.CtlID >= NavOverview && item.CtlID <= NavSettings) {
+        Fill(item.hDC, rect, Sidebar);
+        const unsigned index = item.CtlID - NavOverview;
+        const bool current = static_cast<Page>(index) == page_;
+        if (current || selected) {
+            Rounded(item.hDC, rect, S(11), Panel, Panel);
+            if (current) Rounded(item.hDC, {rect.left, rect.top, rect.left + S(4), rect.bottom}, S(4), Cyan, Cyan);
+        }
+        const int center = (rect.top + rect.bottom) / 2;
+        brand_.Draw(item.hDC, Pages[index].icon, {rect.left + S(14), center - S(11), rect.left + S(36), center + S(11)},
+            current ? 255 : 177);
+        DrawTextLine(item.hDC, {rect.left + S(49), rect.top, rect.right - S(9), rect.bottom},
+            current ? Strong : Body, Pages[index].name, current ? Foreground : Muted);
+    } else if (item.CtlType == ODT_LISTBOX) {
         Fill(item.hDC, rect, Panel);
         if (item.itemID >= feeds_.size()) return;
         InflateRect(&rect, -S(1), -S(2));
-        Rounded(item.hDC, rect, S(9), selected ? RGB(49, 36, 67) : Panel, selected ? RGB(94, 66, 120) : Panel);
-        const auto badge = StatusBadge(Status(*feeds_[item.itemID]).state);
-        Dot(item.hDC, rect.left + S(13), (rect.top + rect.bottom - S(7)) / 2, S(7), badge.color);
-        const auto& name = feeds_[item.itemID]->name;
-        const auto title = name == CameraNames[item.itemID] ? L"Camera " + std::to_wstring(item.itemID + 1) : name;
-        DrawTextLine(item.hDC, {rect.left + S(30), rect.top, rect.right - S(73), rect.bottom}, Strong,
-            title, Foreground);
-        DrawTextLine(item.hDC, {rect.left + S(107), rect.top, rect.right - S(11), rect.bottom}, Small,
-            badge.label, badge.color, DT_RIGHT);
+        Rounded(item.hDC, rect, S(9), selected ? RGB(19, 40, 57) : Panel, selected ? RGB(35, 107, 126) : Panel);
+        const auto& feed = *feeds_[item.itemID];
+        const auto badge = StatusBadge(Status(feed).state);
+        const int center = (rect.top + rect.bottom) / 2;
+        brand_.Draw(item.hDC, BRAND_VIRTUAL_CAMERA, {rect.left + S(12), center - S(11), rect.left + S(34), center + S(11)}, 215);
+        DrawTextLine(item.hDC, {rect.left + S(46), rect.top + S(4), rect.right - S(90), center + S(3)}, Strong,
+            feed.name, Foreground);
+        const auto device = std::ranges::find(devices_, feed.saved.input, &Device::id);
+        DrawTextLine(item.hDC, {rect.left + S(46), center + S(2), rect.right - S(90), rect.bottom - S(4)}, Small,
+            device == devices_.end() ? L"No input connected" : device->name, Muted);
+        Dot(item.hDC, rect.right - S(75), center - S(3), S(6), badge.color);
+        DrawTextLine(item.hDC, {rect.right - S(64), rect.top, rect.right - S(9), rect.bottom}, Small, badge.label, badge.color);
     } else if (item.CtlType == ODT_COMBOBOX) {
-        Fill(item.hDC, rect, selected ? RGB(65, 47, 93) : Field);
+        Fill(item.hDC, rect, selected ? RGB(26, 52, 72) : Field);
         if (item.itemID == UINT_MAX) return;
         rect.left += S(10);
         DrawTextLine(item.hDC, rect, Body, ItemText(item.hwndItem, item.itemID), Foreground);
     } else {
-        const bool primary = item.CtlID == Setup || (item.CtlID == RunFeed &&
-            !feeds_.empty() && Status(Selected()).state == CaptureState::Idle);
-        const bool onPanel = item.CtlID == AddCamera || item.CtlID == RunFeed || item.CtlID == Rename || item.CtlID == ToggleStartup;
+        const bool primary = item.CtlID == RunFeed && !feeds_.empty() && Status(Selected()).state == CaptureState::Idle;
+        const bool onPanel = item.CtlID != AddCamera && item.CtlID != Refresh;
         Fill(item.hDC, rect, onPanel ? Panel : Background);
-        const COLORREF fill = enabled && primary ? (selected ? Lilac : Pink) : selected ? Border : Field;
-        Rounded(item.hDC, rect, S(9), fill, enabled && primary ? fill : (focused ? Lilac : Border));
+        if (enabled && primary && !selected) GradientButton(item.hDC, rect, S(10));
+        else {
+            const COLORREF fill = enabled && primary ? Cyan : selected ? Border : Field;
+            Rounded(item.hDC, rect, S(9), fill, focused ? Cyan : Border);
+        }
         wchar_t caption[120];
         GetWindowTextW(item.hwndItem, caption, ARRAYSIZE(caption));
-        DrawTextLine(item.hDC, rect, Strong, caption, enabled ? (primary ? Background : Foreground) : Muted, DT_CENTER);
+        const bool toggleOn = (item.CtlID == ToggleStartup || item.CtlID == ToggleTray) && wcscmp(caption, L"On") == 0;
+        const COLORREF text = !enabled ? Muted : primary ? Preview : item.CtlID == Setup || toggleOn ? Cyan : Foreground;
+        const int icon = item.CtlID == Refresh ? BRAND_REFRESH : item.CtlID == TogglePreview ? BRAND_PREVIEW :
+            item.CtlID == RunFeed ? (primary ? BRAND_PLAY : BRAND_STOP) : 0;
+        auto label = rect;
+        if (icon && !(primary && enabled)) {
+            const int y = (rect.top + rect.bottom) / 2;
+            brand_.Draw(item.hDC, icon, {rect.left + S(10), y - S(8), rect.left + S(26), y + S(8)}, enabled ? 225 : 130);
+            label.left += S(22);
+        }
+        DrawTextLine(item.hDC, label, Strong, caption, text, DT_CENTER);
     }
     if (focused && enabled) {
         InflateRect(&rect, -S(4), -S(4));
@@ -1031,82 +1288,146 @@ void App::Paint() {
 
 void App::Render(HDC dc, RECT client) {
     Fill(dc, client, Background);
-    TRIVERTEX vertices[] = {{0, 0, 8448, 4864, 11008, 0}, {client.right, S(96), 3840, 3072, 5888, 0}};
-    GRADIENT_RECT gradient{0, 1};
-    GradientFill(dc, vertices, ARRAYSIZE(vertices), &gradient, 1, GRADIENT_FILL_RECT_H);
-    if (logo_) DrawIconEx(dc, S(24), S(20), logo_, S(68), S(68), 0, nullptr, DI_NORMAL);
-    DrawTextLine(dc, {S(108), S(23), client.right - S(325), S(66)}, Title, L"Fonias Capture", Foreground);
-    DrawTextLine(dc, {S(110), S(70), client.right - S(325), S(90)}, Body,
-        L"Share your video with OBS and Google Meet", Muted);
-    Rounded(dc, side_, S(17), Panel, Border);
-    Rounded(dc, main_, S(17), Panel, Border);
-    DrawTextLine(dc, {side_.left + S(17), side_.top + S(13), side_.right - S(12), side_.top + S(47)},
-        Strong, L"Virtual cameras", Foreground);
-    Fill(dc, {side_.left + S(15), side_.top + S(50), side_.right - S(15), side_.top + S(50) + 1}, Border);
-    if (!feeds_.empty()) RenderFeed(dc);
+    Fill(dc, side_, Sidebar);
+    const RECT logo{S(10), S(18), side_.right - S(10), S(88)};
+    if (!brand_.Draw(dc, BRAND_LOGO, logo)) DrawTextLine(dc, logo, Strong, L"Fonias Capture Utility", Foreground);
+    const auto& page = Pages[static_cast<unsigned>(page_)];
+    const int headerRight = main_.right - (page_ == Page::Sources || page_ == Page::Cameras ? S(160) : 0);
+    DrawTextLine(dc, {main_.left, S(31), headerRight, S(79)}, Title, page.name, Foreground);
+    DrawTextLine(dc, {main_.left, S(84), headerRight, S(108)}, Body, page.description, Muted);
 
-    const int y = main_.bottom + S(18);
-    const int footerRight = Ready() ? main_.right : main_.right - S(211);
-    const auto setupState = Ready() ? std::to_wstring(installed_) + L" cameras installed" :
-        installed_ ? L"Virtual cameras need an update" : L"Virtual cameras need setup";
-    Dot(dc, side_.left + S(1), y + S(11), S(7), Ready() ? Live : Warning);
-    DrawTextLine(dc, {side_.left + S(17), y, footerRight, y + S(27)}, Strong, setupState, Ready() ? Live : Warning);
-    const auto hint = FAILED(enumeration_) ? L"Windows could not list your capture devices."
-        : Ready() ? L"Keep Fonias open while sharing. Apps may select their own video quality."
-                 : L"Approve Windows setup to make the cameras available in your apps.";
-    DrawTextLine(dc, {side_.left + S(17), y + S(28), footerRight, y + S(50)}, Small, hint, Muted);
+    if (feeds_.empty()) return;
+    switch (page_) {
+    case Page::Overview: RenderOverview(dc); break;
+    case Page::Sources: RenderSources(dc); break;
+    case Page::Cameras: RenderCameras(dc); break;
+    case Page::Settings: RenderSettings(dc); break;
+    }
 }
 
-void App::RenderFeed(HDC dc) {
+void App::RenderOverview(HDC dc) {
+    Rounded(dc, primary_, S(18), Panel, Border);
+    Rounded(dc, secondary_, S(18), Panel, Border);
+    DrawTextLine(dc, {primary_.left + S(21), primary_.top + S(14), primary_.right - S(164), primary_.top + S(52)},
+        Heading, L"Camera preview", Foreground);
+    DrawPreview(dc, Status(Selected()));
+    RenderOutput(dc, true);
+    const int y = main_.bottom + S(16);
+    brand_.Draw(dc, BRAND_LINK, {main_.left, y + S(4), main_.left + S(16), y + S(20)}, 175);
+    DrawTextLine(dc, {main_.left + S(25), y, main_.right, y + S(25)}, Small,
+        Ready() ? L"Select the virtual camera by name in OBS or Google Meet." : L"Install the virtual cameras to make them available in your apps.",
+        Muted);
+}
+
+void App::RenderSources(HDC dc) {
+    Rounded(dc, primary_, S(18), Panel, Border);
+    Rounded(dc, secondary_, S(18), Panel, Border);
+    const int left = primary_.left + S(21), right = primary_.right - S(21), top = primary_.top;
+    DrawTextLine(dc, {left, top + S(16), right, top + S(54)}, Heading, L"Capture settings", Foreground);
+    const auto& feed = Selected();
+    const auto detail = feed.capture ? L"Stop this camera to change its source or format." : FeedDetail(feed);
+    DrawTextLine(dc, {left, top + S(296), right, top + S(326)}, Small, detail,
+        FAILED(Status(feed).error) ? Warning : Muted);
+
+    const int x = secondary_.left + S(21), edge = secondary_.right - S(21);
+    DrawTextLine(dc, {x, top + S(16), edge, top + S(54)}, Heading, L"Selected camera", Foreground);
+    DrawTextLine(dc, {x, top + S(61), edge, top + S(82)}, Strong, L"Virtual camera", Foreground);
+    Fill(dc, {x, top + S(152), edge, top + S(153)}, Border);
+    DrawTextLine(dc, {x, top + S(172), edge, top + S(199)}, Strong, L"Device capabilities", Foreground);
+    const auto* scan = ModesFor(feed.saved.input);
+    const auto available = FAILED(enumeration_) ? L"Device enumeration failed" : !Connected(feed.saved.input) ? L"Select a connected device" :
+        !scan ? L"Reading supported modes…" : FAILED(scan->result) ? L"Could not read device modes" :
+        std::to_wstring(scan->modes.size()) + L" supported modes";
+    DrawTextLine(dc, {x, top + S(203), edge, top + S(230)}, Body, available, Muted);
+    DrawTextLine(dc, {x, top + S(244), edge, top + S(270)}, Small,
+        L"Modes are reported by Windows.", Muted);
+}
+
+void App::RenderCameras(HDC dc) {
+    Rounded(dc, primary_, S(18), Panel, Border);
+    Rounded(dc, secondary_, S(18), Panel, Border);
+    const int left = primary_.left + S(21), right = primary_.right - S(21), top = primary_.top;
+    DrawTextLine(dc, {left, top + S(14), right, top + S(52)}, Heading, L"Camera outputs", Foreground);
+    Fill(dc, {left, top + S(59), right, top + S(60)}, Border);
+    RenderOutput(dc, false);
+}
+
+void App::RenderSettings(HDC dc) {
+    Rounded(dc, primary_, S(18), Panel, Border);
+    const int left = primary_.left + S(22), right = primary_.right - S(22), top = primary_.top;
+    DrawTextLine(dc, {left, top + S(15), right, top + S(53)}, Heading, L"Application settings", Foreground);
+    for (const int separator : {65, 145, 225, 305}) Fill(dc, {left, top + S(separator), right, top + S(separator) + 1}, Border);
+
+    DrawTextLine(dc, {left, top + S(78), right - S(160), top + S(105)}, Strong, L"Live preview", Foreground);
+    DrawTextLine(dc, {left, top + S(109), right - S(160), top + S(133)}, Small,
+        L"Hide the preview to save resources while your cameras keep sharing.", Muted);
+    DrawTextLine(dc, {left, top + S(155), right - S(100), top + S(183)}, Strong, L"Start with Windows", Foreground);
+    DrawTextLine(dc, {left, top + S(184), right - S(100), top + S(208)}, Small, L"Open Fonias Capture Utility when you sign in.", Muted);
+    DrawTextLine(dc, {left, top + S(235), right - S(100), top + S(263)}, Strong, L"Keep running in the tray", Foreground);
+    DrawTextLine(dc, {left, top + S(264), right - S(100), top + S(288)}, Small, L"Close the window and keep your cameras sharing.", Muted);
+    DrawTextLine(dc, {left, top + S(315), right - S(210), top + S(343)}, Strong, L"Windows camera setup", Foreground);
+    const auto setupStatus = Ready() ? std::to_wstring(installed_) + L" virtual cameras installed" :
+        installed_ ? L"Virtual cameras need an update" : L"Virtual cameras need setup";
+    DrawTextLine(dc, {left, top + S(344), right - S(210), top + S(368)}, Small, setupStatus, Ready() ? Live : Warning);
+}
+
+void App::RenderOutput(HDC dc, bool picker) {
     const auto& feed = Selected();
     const auto status = Status(feed);
     const auto badge = StatusBadge(status.state);
-    const int left = main_.left + S(21), right = main_.right - S(21), top = main_.top;
-    const RECT chip{right - S(95), top + S(20), right, top + S(47)};
-    DrawTextLine(dc, {left, top + S(14), right - S(198), top + S(49)}, Heading, feed.name, Foreground);
-    Rounded(dc, chip, S(16), Field, Border);
-    Dot(dc, chip.left + S(10), chip.top + S(10), S(7), badge.color);
-    DrawTextLine(dc, {chip.left + S(23), chip.top, chip.right, chip.bottom}, Small, badge.label, badge.color);
+    const int left = secondary_.left + S(21), right = secondary_.right - S(21), top = secondary_.top;
+    DrawTextLine(dc, {left, top + S(14), right, top + S(52)}, Heading, L"Virtual camera", Foreground);
+    Rounded(dc, {left, top + S(66), right, top + S(102)}, S(9), Field, Field);
+    Dot(dc, left + S(12), top + S(81), S(7), badge.color);
+    DrawTextLine(dc, {left + S(28), top + S(66), right - S(9), top + S(102)}, Body, badge.label, badge.color);
+    DrawTextLine(dc, {left, top + S(114), right, top + S(140)}, Strong, L"Output", Foreground);
+    if (!picker) DrawTextLine(dc, {left, top + S(150), right, top + S(180)}, Body, feed.name, Muted);
 
-    const auto displayed = DisplayedMode();
-    std::wstring detail = SizeText(displayed.size) + L"  ·  " + RateText(FramesPerSecond(displayed)) +
-        L"  ·  " + FormatNames[static_cast<unsigned>(feed.saved.profile.format)];
-    DrawTextLine(dc, {left, top + S(49), right, top + S(69)}, Small, detail, Muted);
-    DrawPreview(dc, status);
+    const int details = top + S(picker ? 265 : 303);
+    Fill(dc, {left, details, right, details + 1}, Border);
+    const auto mode = DisplayedMode();
+    const auto profile = SizeText(mode.size) + L"  ·  " + RateText(FramesPerSecond(mode));
+    DrawTextLine(dc, {left, details + S(11), right, details + S(32)}, Small, profile, Muted);
+    DrawTextLine(dc, {left, details + S(36), right, details + S(59)}, Small, FeedDetail(feed),
+        FAILED(status.error) ? Warning : Muted);
+}
 
+std::wstring App::FeedDetail(const Feed& feed) const {
+    const auto status = Status(feed);
     if (status.state == CaptureState::Live) {
-        detail = L"Input  " + SizeText(status.size);
+        auto detail = L"Input " + SizeText(status.size);
         if (status.fps) detail += L" at " + RateText(status.fps);
         if (std::ranges::count_if(feeds_, [&](const auto& other) { return other->capture == feed.capture; }) > 1) {
             detail += L"  ·  Shared input";
         }
-    } else if (FAILED(status.error)) detail = ErrorText(status.error);
-    else if (status.state == CaptureState::Idle) {
-        const auto* scan = ModesFor(feed.saved.input);
-        if (scan && FAILED(scan->result)) detail = L"Could not read device modes. Release the input in other apps and refresh.";
-        else if (feed.resumePending && !Connected(feed.saved.input)) detail = L"Waiting to resume when this input reconnects.";
-        else if (feed.resumePending && scan && std::ranges::find(scan->modes, ModeOf(feed.saved.profile)) == scan->modes.end()) {
-            detail = L"Saved mode unavailable. Choose a supported mode and start the feed.";
-        } else detail = L"Choose an input and start the feed.";
+        return detail;
     }
-    else detail = L"Waiting for the capture device.";
-    DrawTextLine(dc, {left, main_.bottom - S(44), right - S(155), main_.bottom - S(13)}, Small, detail,
-        FAILED(status.error) ? Warning : Muted);
+    if (FAILED(status.error)) return ErrorText(status.error);
+    const auto* scan = ModesFor(feed.saved.input);
+    if (scan && FAILED(scan->result)) return L"Release the device and refresh.";
+    if (feed.resumePending && !Connected(feed.saved.input)) return L"Waiting for the saved input.";
+    if (feed.resumePending && scan && std::ranges::find(scan->modes, ModeOf(feed.saved.profile)) == scan->modes.end()) {
+        return L"Saved mode unavailable.";
+    }
+    if (status.state != CaptureState::Idle) return L"Waiting for the capture device.";
+    if (feed.saved.input.empty()) return L"No source selected.";
+    return FormatNames[static_cast<unsigned>(feed.saved.profile.format)];
 }
 
 void App::DrawPreview(HDC dc, CaptureStatus status) {
     const RECT surface = previewRect_;
-    Rounded(dc, surface, S(11), Background, Border);
+    Rounded(dc, surface, S(13), Preview, Preview);
     if (!showPreview_) {
         DrawTextLine(dc, surface, Body, L"Preview hidden", Muted, DT_CENTER);
         return;
     }
     if (preview_.empty()) {
-        const int x = (surface.left + surface.right) / 2, y = (surface.top + surface.bottom) / 2 - S(13);
-        Rounded(dc, {x - S(20), y - S(15), x + S(20), y + S(15)}, S(9), RGB(34, 24, 50), RGB(103, 76, 137));
-        Rounded(dc, {x - S(8), y - S(8), x + S(8), y + S(8)}, S(13), Background, Lilac);
-        const auto hint = status.state == CaptureState::Idle ? L"Preview offline" : L"Waiting for video";
-        DrawTextLine(dc, {surface.left, y + S(25), surface.right, y + S(53)}, Body, hint, Muted, DT_CENTER);
+        const int x = (surface.left + surface.right) / 2, y = (surface.top + surface.bottom) / 2;
+        brand_.Draw(dc, BRAND_FRAME, {x - S(138), y - S(94), x + S(138), y + S(94)}, 91);
+        brand_.Draw(dc, BRAND_CAMERA, {x - S(23), y - S(33), x + S(23), y + S(13)}, 178);
+        const auto hint = Selected().saved.input.empty() ? L"No video source selected" :
+            status.state == CaptureState::Idle ? L"Camera inactive" : L"Waiting for video";
+        DrawTextLine(dc, {surface.left, y + S(24), surface.right, y + S(48)}, Body, hint, Muted, DT_CENTER);
         return;
     }
 
@@ -1145,6 +1466,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     const HRESULT media = SUCCEEDED(com) ? MFStartup(MF_VERSION) : com;
     int result = 1;
     if (SUCCEEDED(media)) {
+        MigrateStartupName();
         INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
         InitCommonControlsEx(&controls);
         {

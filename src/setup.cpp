@@ -11,6 +11,8 @@
 
 namespace {
 
+constexpr wchar_t SetupTitle[] = L"Fonias Capture Utility Setup";
+
 std::filesystem::path InstalledDriverModule() {
     wchar_t module[MAX_PATH]{};
     DWORD bytes = sizeof(module);
@@ -123,7 +125,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
     const DWORD acquired = WaitForSingleObject(installer, 0);
     if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) {
         CloseHandle(installer);
-        MessageBoxW(nullptr, L"Another Fonias camera setup is running.", L"Fonias Camera Setup", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"The camera setup is already running.", SetupTitle, MB_OK | MB_ICONINFORMATION);
         return 1;
     }
 
@@ -151,14 +153,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         MessageBoxW(nullptr, rename ? L"Camera name saved. Reopen the camera picker in OBS, Meet, or other apps."
             : remove ? L"The Fonias virtual cameras have been removed."
             : L"Your Fonias virtual cameras are ready. Reopen any app that already listed your cameras.",
-            L"Fonias Camera Setup", MB_OK | MB_ICONINFORMATION);
+            SetupTitle, MB_OK | MB_ICONINFORMATION);
     } else if (result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-        MessageBoxW(nullptr, L"Another Fonias camera already uses that name.", L"Fonias Camera Setup", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"Another virtual camera already uses that name.", SetupTitle, MB_OK | MB_ICONINFORMATION);
     } else {
         wchar_t message[240];
-        swprintf_s(message, L"Camera setup failed (0x%08lX). Run the Fonias installer again to repair the installed camera files.",
+        swprintf_s(message, L"Camera setup failed (0x%08lX). Run the Fonias Capture Utility installer again to repair the camera files.",
             static_cast<unsigned long>(result));
-        MessageBoxW(nullptr, message, L"Fonias Camera Setup", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, message, SetupTitle, MB_OK | MB_ICONERROR);
     }
     ReleaseMutex(installer);
     CloseHandle(installer);

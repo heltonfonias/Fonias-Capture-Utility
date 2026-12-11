@@ -8,7 +8,8 @@ namespace fonias {
 
 inline constexpr wchar_t SettingsKey[] = L"Software\\Fonias Capture Utility";
 inline constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-inline constexpr wchar_t StartupName[] = L"Fonias Capture";
+inline constexpr wchar_t ProductName[] = L"Fonias Capture Utility";
+inline constexpr wchar_t LegacyStartupName[] = L"Fonias Capture";
 inline constexpr size_t MaxCameraName = 60;
 inline constexpr wchar_t SetupMutex[] = L"Global\\FoniasCaptureUtility.Setup";
 inline constexpr DWORD CameraProtocol = 3;
@@ -77,7 +78,10 @@ unsigned InstalledCameraCount();
 DWORD InstalledProtocol();
 bool PreviewEnabled();
 HRESULT SavePreviewEnabled(bool enabled);
+bool KeepInTray();
+HRESULT SaveKeepInTray(bool enabled);
 bool StartWithWindows();
 HRESULT SaveStartWithWindows(bool enabled);
+void MigrateStartupName();
 
 }
