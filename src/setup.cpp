@@ -11,6 +11,15 @@
 
 namespace {
 
+std::filesystem::path InstalledDriverModule() {
+    wchar_t module[MAX_PATH]{};
+    DWORD bytes = sizeof(module);
+    const LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, fonias::SettingsKey, L"DriverModule", RRF_RT_REG_SZ,
+        nullptr, module, &bytes);
+    if (status != ERROR_SUCCESS) return {};
+    return module;
+}
+
 HRESULT InvokeRegistration(const std::filesystem::path& module, unsigned count) {
     const HMODULE dll = LoadLibraryExW(module.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
     if (!dll) return HRESULT_FROM_WIN32(GetLastError());
@@ -122,13 +131,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
     HRESULT result = SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr, &programFiles);
     if (SUCCEEDED(result)) {
         const auto folder = std::filesystem::path(programFiles) / L"Fonias Capture Utility";
-        const auto module = folder / fonias::FilterDll;
+        const auto installed = InstalledDriverModule();
+        const auto module = installed.empty() ? folder / fonias::FilterDll : installed;
         if (remove) {
             result = InvokeRegistration(module, 0);
             if (SUCCEEDED(result) && !DeleteFileW(module.c_str())) result = HRESULT_FROM_WIN32(GetLastError());
             if (SUCCEEDED(result)) RemoveDirectoryW(folder.c_str());
         } else if (rename) {
             result = InvokeRename(module, channel, name);
+        } else if (!installed.empty()) {
+            result = InvokeRegistration(module, count);
         } else {
             result = Install(folder, module, count);
         }
@@ -144,7 +156,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         MessageBoxW(nullptr, L"Another Fonias camera already uses that name.", L"Fonias Camera Setup", MB_OK | MB_ICONINFORMATION);
     } else {
         wchar_t message[240];
-        swprintf_s(message, L"Camera setup failed (0x%08lX). Close apps using the Fonias cameras and keep the setup EXE and camera DLL in the same folder.",
+        swprintf_s(message, L"Camera setup failed (0x%08lX). Run the Fonias installer again to repair the installed camera files.",
             static_cast<unsigned long>(result));
         MessageBoxW(nullptr, message, L"Fonias Camera Setup", MB_OK | MB_ICONERROR);
     }

@@ -6,7 +6,7 @@ Fonias lets OBS Studio, Google Meet, and other compatible apps read your camera 
 
 ## Set up and share
 
-1. Run `Fonias-Capture-Setup-win-x64.exe` and accept the Windows administrator prompt. If you are upgrading, close the previous Fonias app and any apps using its virtual cameras first. The installer registers the cameras and creates a **Fonias Capture** shortcut in the Start menu. Saved input assignments carry over.
+1. Run `Fonias-Capture-Setup-win-x64.exe` and accept the Windows administrator prompt. Close the Fonias utility before upgrading. The installer registers the cameras and creates a **Fonias Capture** shortcut in the Start menu. Saved input assignments carry over. Reopen camera clients after upgrading so they load the new driver.
 2. Open **Fonias Capture** from Start. Release the physical inputs in OBS and other apps, then select a virtual camera in Fonias, pick its **Capture device**, choose its video settings, and click **Start feed**. Repeat for any other feeds you need.
 3. In any OBS instance, add or edit a **Video Capture Device** and select the Fonias virtual camera. In Google Meet, allow camera access and select the same device under **Settings → Video → Camera**. Reopen the camera picker or app after installing or adding devices.
 4. Use **Add camera** to create additional Windows cameras up to **Fonias Virtual Camera 16**. Windows requests administrator approval when adding a device. Select the same input on several cameras to give it different output profiles, or pick different inputs for independent feeds.

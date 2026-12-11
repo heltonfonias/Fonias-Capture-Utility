@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.3.1"
 #endif
 #ifndef PackageDir
   #define PackageDir "..\build\package"
@@ -32,12 +32,16 @@ OutputBaseFilename=Fonias-Capture-Setup-win-x64
 [Files]
 Source: "{#PackageDir}\FoniasCaptureUtility.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\FoniasCameraSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PackageDir}\FoniasVirtualCamera.dll"; DestDir: "{app}"; Flags: ignoreversion regserver 64bit
+; A running camera client can keep the previous DLL loaded during an upgrade.
+Source: "{#PackageDir}\FoniasVirtualCamera.dll"; DestDir: "{app}\camera\{#AppVersion}"; Flags: onlyifdoesntexist regserver 64bit
 Source: "{#PackageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\Microsoft-DirectShow-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{commonprograms}\Fonias Capture"; Filename: "{app}\FoniasCaptureUtility.exe"; WorkingDir: "{app}"
+
+[Registry]
+Root: HKLM; Subkey: "Software\Fonias Capture Utility"; ValueName: "DriverModule"; ValueType: string; ValueData: "{app}\camera\{#AppVersion}\FoniasVirtualCamera.dll"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\FoniasCaptureUtility.exe"; Description: "Open Fonias Capture"; Flags: postinstall nowait skipifsilent runasoriginaluser
