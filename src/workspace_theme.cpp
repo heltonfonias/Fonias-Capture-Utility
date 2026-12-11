@@ -121,10 +121,14 @@ bool BrandAssets::Draw(HDC dc, int id, RECT bounds, BYTE opacity) const {
 void GradientButton(HDC dc, RECT bounds, int radius) {
     const int saved = SaveDC(dc);
     if (!saved) return;
-    const auto clip = CreateRoundRectRgn(bounds.left, bounds.top, bounds.right, bounds.bottom, radius, radius);
-    if (clip) {
-        ExtSelectClipRgn(dc, clip, RGN_AND);
-        DeleteObject(clip);
+    // Region clipping uses device coordinates, including the viewport offset when printing child controls.
+    POINT corners[] = {{bounds.left, bounds.top}, {bounds.right, bounds.bottom}};
+    if (LPtoDP(dc, corners, ARRAYSIZE(corners))) {
+        const auto clip = CreateRoundRectRgn(corners[0].x, corners[0].y, corners[1].x, corners[1].y, radius, radius);
+        if (clip) {
+            ExtSelectClipRgn(dc, clip, RGN_AND);
+            DeleteObject(clip);
+        }
     }
     TRIVERTEX vertices[] = {Vertex(bounds.left, bounds.top, Cyan), Vertex(bounds.right, bounds.top, Blue),
         Vertex(bounds.left, bounds.bottom, Blue), Vertex(bounds.right, bounds.bottom, Purple)};
