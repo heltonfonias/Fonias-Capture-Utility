@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <system_error>
 
 using Microsoft::WRL::ComPtr;
@@ -83,67 +84,99 @@ struct SourceSession {
 
 struct CaptureMode {
     ComPtr<IMFMediaType> type;
-    UINT32 width, height, numerator, denominator;
-    int score;
+    VideoMode mode;
+    bool nativeNv12;
 };
 
-HRESULT ChooseMode(IMFSourceReader* reader, Profile profile) {
-    std::vector<CaptureMode> modes;
+HRESULT OpenDevice(const std::wstring& id, IMFMediaSource** source) {
+    ComPtr<IMFAttributes> attributes;
+    HRESULT result = MFCreateAttributes(&attributes, 2);
+    if (FAILED(result)) return result;
+    if (FAILED(result = attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) ||
+        FAILED(result = attributes->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, id.c_str()))) return result;
+    return MFCreateDeviceSource(attributes.Get(), source);
+}
+
+VideoMode ReadMode(IMFMediaType* type, const GUID& rate, Size size) {
+    UINT32 numerator{}, denominator{};
+    if (FAILED(MFGetAttributeRatio(type, rate, &numerator, &denominator)) || !numerator || !denominator) return {};
+    const UINT32 divisor = std::gcd(numerator, denominator);
+    numerator /= divisor;
+    denominator /= divisor;
+    if (numerator > INT_MAX || denominator > INT_MAX) return {};
+    return {size, static_cast<int>(numerator), static_cast<int>(denominator)};
+}
+
+HRESULT ReadCaptureModes(IMFSourceReader* reader, std::vector<CaptureMode>& modes) {
     for (DWORD index = 0;; ++index) {
         ComPtr<IMFMediaType> type;
         const HRESULT result = reader->GetNativeMediaType(VideoStream, index, &type);
-        if (result == MF_E_NO_MORE_TYPES) break;
+        if (result == MF_E_NO_MORE_TYPES) return modes.empty() ? MF_E_INVALIDMEDIATYPE : S_OK;
         if (FAILED(result)) return result;
 
-        UINT32 width{}, height{}, numerator{}, denominator{};
+        UINT32 width{}, height{};
         if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height)) ||
-            FAILED(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator)) ||
-            width < 2 || height < 2 || !numerator || !denominator) continue;
-
-        const auto fps = static_cast<int>(std::min(1000.0, double(numerator) / denominator + 0.5));
-        const int distance = std::abs(static_cast<int>(std::min(width, 8192u)) - profile.size.width) +
-            std::abs(static_cast<int>(std::min(height, 8192u)) - profile.size.height);
-        const int aspectPenalty = static_cast<int>(std::min(4000.0,
-            std::abs(double(width) / height - double(profile.size.width) / profile.size.height) * 1400));
-        const int frameRatePenalty = std::abs(fps - profile.fps) * 25 + (fps < profile.fps ? 400 : 0);
-        const int score = -distance - aspectPenalty - frameRatePenalty;
-        modes.push_back({std::move(type), width, height, numerator, denominator, score});
+            width > MaxDimension || height > MaxDimension) continue;
+        const Size size{static_cast<int>(width), static_cast<int>(height)};
+        GUID subtype{};
+        type->GetGUID(MF_MT_SUBTYPE, &subtype);
+        const auto nominal = ReadMode(type.Get(), MF_MT_FRAME_RATE, size);
+        if (ValidMode(nominal)) modes.push_back({type, nominal, subtype == MFVideoFormat_NV12});
+        VideoMode previous = nominal;
+        for (const auto* attr : {&MF_MT_FRAME_RATE_RANGE_MIN, &MF_MT_FRAME_RATE_RANGE_MAX}) {
+            const auto edge = ReadMode(type.Get(), *attr, size);
+            if (!ValidMode(edge) || edge == nominal || edge == previous) continue;
+            ComPtr<IMFMediaType> rateVariant;
+            if (SUCCEEDED(MFCreateMediaType(&rateVariant)) &&
+                SUCCEEDED(type->CopyAllItems(rateVariant.Get())) &&
+                SUCCEEDED(MFSetAttributeRatio(rateVariant.Get(), MF_MT_FRAME_RATE, edge.numerator, edge.denominator))) {
+                modes.push_back({std::move(rateVariant), edge, subtype == MFVideoFormat_NV12});
+            }
+            previous = edge;
+        }
     }
+}
 
-    std::stable_sort(modes.begin(), modes.end(), [](const CaptureMode& left, const CaptureMode& right) {
-        return left.score > right.score;
+HRESULT ChooseMode(IMFSourceReader* reader, Profile profile) {
+    std::vector<CaptureMode> modes;
+    HRESULT lastError = ReadCaptureModes(reader, modes);
+    if (FAILED(lastError)) return lastError;
+    const auto preferred = ModeOf(profile);
+    const bool exact = std::ranges::find(modes, preferred, &CaptureMode::mode) != modes.end();
+    const auto score = [&](const CaptureMode& candidate) {
+        const auto mode = candidate.mode;
+        return std::abs(mode.size.width - preferred.size.width) + std::abs(mode.size.height - preferred.size.height) +
+            std::abs(FramesPerSecond(mode) - FramesPerSecond(preferred)) * 25 + (candidate.nativeNv12 ? 0 : 0.1);
+    };
+    std::stable_sort(modes.begin(), modes.end(), [&](const CaptureMode& left, const CaptureMode& right) {
+        return score(left) < score(right);
     });
 
-    HRESULT lastError = MF_E_INVALIDMEDIATYPE;
-    for (const auto& mode : modes) {
-        lastError = reader->SetCurrentMediaType(VideoStream, nullptr, mode.type.Get());
+    ComPtr<IMFSourceReaderEx> advanced;
+    reader->QueryInterface(IID_PPV_ARGS(&advanced));
+    for (const auto& candidate : modes) {
+        const auto mode = candidate.mode;
+        if (exact && mode != preferred) continue;
+        lastError = advanced ? advanced->SetNativeMediaType(VideoStream, candidate.type.Get(), nullptr) : E_NOINTERFACE;
+        if (FAILED(lastError)) lastError = reader->SetCurrentMediaType(VideoStream, nullptr, candidate.type.Get());
         if (FAILED(lastError)) continue;
 
         ComPtr<IMFMediaType> output;
         lastError = MFCreateMediaType(&output);
         if (FAILED(lastError)) return lastError;
-        const double fit = std::min({1.0, double(MaxWidth) / mode.width, double(MaxHeight) / mode.height});
-        const auto width = std::max(2u, static_cast<UINT32>(mode.width * fit) & ~1u);
-        const auto height = std::max(2u, static_cast<UINT32>(mode.height * fit) & ~1u);
-        const bool limitRate = double(mode.numerator) / mode.denominator > profile.fps + 0.5;
         if (FAILED(lastError = output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
             FAILED(lastError = output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12)) ||
-            FAILED(lastError = MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width, height)) ||
-            FAILED(lastError = MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE,
-                limitRate ? static_cast<UINT32>(profile.fps) : mode.numerator, limitRate ? 1 : mode.denominator)) ||
+            FAILED(lastError = MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, mode.size.width, mode.size.height)) ||
+            FAILED(lastError = MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, mode.numerator, mode.denominator)) ||
             FAILED(lastError = output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive))) return lastError;
 
         lastError = reader->SetCurrentMediaType(VideoStream, nullptr, output.Get());
         if (SUCCEEDED(lastError)) return S_OK;
-        if (limitRate && SUCCEEDED(MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, mode.numerator, mode.denominator))) {
-            lastError = reader->SetCurrentMediaType(VideoStream, nullptr, output.Get());
-            if (SUCCEEDED(lastError)) return S_OK;
-        }
     }
     return lastError;
 }
 
-HRESULT FrameShape(IMFSourceReader* reader, Frame& frame, unsigned& fps) {
+HRESULT FrameShape(IMFSourceReader* reader, Frame& frame, double& fps) {
     ComPtr<IMFMediaType> type;
     HRESULT result = reader->GetCurrentMediaType(VideoStream, &type);
     if (FAILED(result)) return result;
@@ -151,13 +184,13 @@ HRESULT FrameShape(IMFSourceReader* reader, Frame& frame, unsigned& fps) {
     GUID subtype{};
     if (FAILED(result = type->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
         FAILED(result = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height))) return result;
-    if (subtype != MFVideoFormat_NV12 || width > MaxWidth || height > MaxHeight) return MF_E_INVALIDMEDIATYPE;
+    if (subtype != MFVideoFormat_NV12 || width > MaxDimension || height > MaxDimension) return MF_E_INVALIDMEDIATYPE;
 
     frame.size = {static_cast<int>(width), static_cast<int>(height)};
     if (!ValidSize(frame.size)) return MF_E_INVALIDMEDIATYPE;
     fps = 0;
     if (SUCCEEDED(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator)) && denominator) {
-        fps = static_cast<unsigned>(double(numerator) / denominator + 0.5);
+        fps = double(numerator) / denominator;
     }
     frame.pixels.resize(ImageBytes(frame.size, PixelFormat::Nv12));
     return S_OK;
@@ -205,6 +238,27 @@ HRESULT EnumerateDevices(std::vector<Device>& devices) {
         if (id.empty() || name.starts_with(L"Fonias Virtual Camera ") || name == L"Fonias Camera" || name == L"Fonias Second PC") continue;
         devices.push_back({name.empty() ? L"Capture device" : std::move(name), std::move(id)});
     }
+    return S_OK;
+}
+
+HRESULT EnumerateCaptureModes(const std::wstring& id, std::vector<VideoMode>& modes) {
+    modes.clear();
+    SourceSession session;
+    HRESULT result = OpenDevice(id, &session.source);
+    if (FAILED(result)) return result;
+    result = MFCreateSourceReaderFromMediaSource(session.source.Get(), nullptr, &session.reader);
+    if (FAILED(result)) return result;
+    std::vector<CaptureMode> native;
+    result = ReadCaptureModes(session.reader.Get(), native);
+    if (FAILED(result)) return result;
+    for (const auto& entry : native) {
+        if (std::ranges::find(modes, entry.mode) == modes.end()) modes.push_back(entry.mode);
+    }
+    std::ranges::sort(modes, [](VideoMode a, VideoMode b) {
+        if (a.size.width != b.size.width) return a.size.width > b.size.width;
+        if (a.size.height != b.size.height) return a.size.height > b.size.height;
+        return FramesPerSecond(a) > FramesPerSecond(b);
+    });
     return S_OK;
 }
 
@@ -286,11 +340,8 @@ void Capture::Run(std::wstring id, Profile profile) {
 HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWriter& writer) {
     SourceSession session;
     ComPtr<IMFAttributes> attributes;
-    HRESULT result = MFCreateAttributes(&attributes, 2);
+    HRESULT result = OpenDevice(id, &session.source);
     if (FAILED(result)) return result;
-    if (FAILED(result = attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) ||
-        FAILED(result = attributes->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, id.c_str())) ||
-        FAILED(result = MFCreateDeviceSource(attributes.Get(), &session.source))) return result;
 
     ComPtr<ReaderCallback> callback;
     callback.Attach(new (std::nothrow) ReaderCallback());
@@ -306,7 +357,7 @@ HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWri
         FAILED(result = ChooseMode(session.reader.Get(), profile))) return result;
 
     Frame frame;
-    unsigned frameRate{};
+    double frameRate{};
     if (FAILED(result = FrameShape(session.reader.Get(), frame, frameRate))) return result;
     const HANDLE events[] = {stop_, callback->ready};
     auto lastFrame = GetTickCount64();
@@ -328,7 +379,7 @@ HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWri
             continue;
         }
         if (FAILED(result = ReadPixels(sample.Get(), frame))) return result;
-        writer.Write(frame);
+        if (FAILED(result = writer.Write(frame))) return result;
         lastFrame = GetTickCount64();
         width_ = frame.size.width;
         height_ = frame.size.height;

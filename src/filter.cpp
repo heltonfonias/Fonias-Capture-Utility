@@ -17,8 +17,6 @@ using namespace fonias;
 namespace {
 
 constexpr GUID Nv12 = {MAKEFOURCC('N', 'V', '1', '2'), 0, 0x0010, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
-constexpr int ModeCount = std::size(Resolutions) * std::size(FrameRates);
-constexpr int CapabilityCount = ModeCount * std::size(Formats);
 constexpr REFERENCE_TIME TicksPerSecond = 10'000'000;
 HINSTANCE moduleInstance{};
 
@@ -28,25 +26,32 @@ const GUID& Subtype(PixelFormat format) {
     return MEDIASUBTYPE_RGB24;
 }
 
-Profile ProfileAt(int index, Profile preferred) {
-    if (index == 0) return preferred;
-    const auto resolution = std::ranges::find(Resolutions, preferred.size) - std::begin(Resolutions);
-    const auto rate = std::ranges::find(FrameRates, preferred.fps) - std::begin(FrameRates);
-    const auto format = std::ranges::find(Formats, preferred.format) - std::begin(Formats);
-    const auto preferredIndex = resolution * std::size(FrameRates) + rate;
-    const unsigned remainder = index <= preferredIndex ? index - 1 : index;
-    return {Resolutions[(remainder % ModeCount) / std::size(FrameRates)], FrameRates[remainder % std::size(FrameRates)],
-        Formats[(format + remainder / ModeCount) % std::size(Formats)]};
+std::vector<Profile> CameraProfiles(Channel channel, Profile preferred) {
+    std::vector<VideoMode> timings{ModeOf(preferred)};
+    const auto add = [&](VideoMode mode) {
+        if (std::ranges::find(timings, mode) == timings.end()) timings.push_back(mode);
+    };
+    for (const auto mode : ReadModes(channel)) add(mode);
+    // Clients can still request smaller standard webcam modes for conferencing.
+    for (const auto size : Resolutions) {
+        for (const int fps : FrameRates) add({size, fps, 1});
+    }
+    std::vector<Profile> profiles;
+    for (unsigned i = 0; i < std::size(Formats); ++i) {
+        const auto format = Formats[(static_cast<unsigned>(preferred.format) + i) % std::size(Formats)];
+        for (const auto mode : timings) profiles.push_back({mode.size, mode.numerator, format, mode.denominator});
+    }
+    return profiles;
 }
 
 HRESULT CreateType(Profile profile, CMediaType& type) {
-    const auto [size, fps, format] = profile;
+    const auto [size, fps, format, denominator] = profile;
     auto* info = reinterpret_cast<VIDEOINFOHEADER*>(type.AllocFormatBuffer(sizeof(VIDEOINFOHEADER)));
     if (!info) return E_OUTOFMEMORY;
     *info = {};
     const auto bytes = ImageBytes(size, format);
-    info->AvgTimePerFrame = TicksPerSecond / fps;
-    info->dwBitRate = static_cast<DWORD>(bytes) * fps * 8;
+    info->AvgTimePerFrame = TicksPerSecond * denominator / fps;
+    info->dwBitRate = static_cast<DWORD>(std::min<uint64_t>(uint64_t(bytes) * fps * 8 / denominator, MAXDWORD));
     auto& bitmap = info->bmiHeader;
     bitmap.biSize = sizeof(BITMAPINFOHEADER);
     bitmap.biWidth = size.width;
@@ -66,7 +71,8 @@ HRESULT CreateType(Profile profile, CMediaType& type) {
 class CameraPin final : public CSourceStream, public IAMStreamConfig, public IKsPropertySet {
 public:
     CameraPin(HRESULT* result, CSource* parent, Channel channel)
-        : CSourceStream(L"Fonias video", result, parent, L"Capture"), reader_(channel), preferred_(ReadProfile(channel)) {}
+        : CSourceStream(L"Fonias video", result, parent, L"Capture"), reader_(channel), preferred_(ReadProfile(channel)),
+          profiles_(CameraProfiles(channel, preferred_)) {}
 
     DECLARE_IUNKNOWN;
 
@@ -80,8 +86,8 @@ public:
         CAutoLock lock(m_pFilter->pStateLock());
         if (position < 0) return E_INVALIDARG;
         if (requested_.IsValid()) return position == 0 ? type->Set(requested_) : VFW_S_NO_MORE_ITEMS;
-        if (position >= CapabilityCount) return VFW_S_NO_MORE_ITEMS;
-        return CreateType(ProfileAt(position, preferred_), *type);
+        if (static_cast<size_t>(position) >= profiles_.size()) return VFW_S_NO_MORE_ITEMS;
+        return CreateType(profiles_[position], *type);
     }
 
     HRESULT CheckMediaType(const CMediaType* type) override {
@@ -89,15 +95,14 @@ public:
             type->FormatLength() < sizeof(VIDEOINFOHEADER) || !type->Format()) return VFW_E_TYPE_NOT_ACCEPTED;
         const auto& info = *reinterpret_cast<const VIDEOINFOHEADER*>(type->Format());
         const Size size{info.bmiHeader.biWidth, info.bmiHeader.biHeight};
-        if (std::ranges::find(Resolutions, size) == std::end(Resolutions)) return VFW_E_TYPE_NOT_ACCEPTED;
-        for (const auto format : Formats) {
+        if (!ValidSize(size)) return VFW_E_TYPE_NOT_ACCEPTED;
+        for (const auto& [supported, fps, format, denominator] : profiles_) {
+            if (supported != size) continue;
             if (*type->Subtype() != Subtype(format)) continue;
-            for (const int fps : FrameRates) {
-                const auto interval = TicksPerSecond / fps;
-                const auto compression = format == PixelFormat::Rgb24 ? BI_RGB : Subtype(format).Data1;
-                if (info.AvgTimePerFrame >= interval - 1 && info.AvgTimePerFrame <= interval + 1 &&
-                    info.bmiHeader.biCompression == compression) return S_OK;
-            }
+            const auto interval = TicksPerSecond * denominator / fps;
+            const auto compression = format == PixelFormat::Rgb24 ? BI_RGB : Subtype(format).Data1;
+            if (info.AvgTimePerFrame >= interval - 1 && info.AvgTimePerFrame <= interval + 1 &&
+                info.bmiHeader.biCompression == compression) return S_OK;
         }
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
@@ -153,7 +158,7 @@ public:
 
     STDMETHODIMP GetNumberOfCapabilities(int* count, int* size) override {
         if (!count || !size) return E_POINTER;
-        *count = CapabilityCount;
+        *count = static_cast<int>(profiles_.size());
         *size = sizeof(VIDEO_STREAM_CONFIG_CAPS);
         return S_OK;
     }
@@ -162,18 +167,18 @@ public:
         if (!type || !caps) return E_POINTER;
         *type = nullptr;
         if (index < 0) return E_INVALIDARG;
-        if (index >= CapabilityCount) return S_FALSE;
+        if (static_cast<size_t>(index) >= profiles_.size()) return S_FALSE;
         CMediaType mediaType;
-        const auto profile = ProfileAt(index, preferred_);
+        const auto profile = profiles_[index];
         const HRESULT result = CreateType(profile, mediaType);
         if (FAILED(result)) return result;
-        const auto [size, fps, format] = profile;
+        const auto size = profile.size;
         const auto* info = reinterpret_cast<const VIDEOINFOHEADER*>(mediaType.Format());
         VIDEO_STREAM_CONFIG_CAPS data{};
         data.guid = FORMAT_VideoInfo;
         data.InputSize = data.MinCroppingSize = data.MaxCroppingSize =
             data.MinOutputSize = data.MaxOutputSize = {size.width, size.height};
-        data.MinFrameInterval = data.MaxFrameInterval = TicksPerSecond / fps;
+        data.MinFrameInterval = data.MaxFrameInterval = FrameInterval(ModeOf(profile));
         data.MinBitsPerSecond = data.MaxBitsPerSecond = static_cast<LONG>(std::min(info->dwBitRate, DWORD(LONG_MAX)));
         std::memcpy(caps, &data, sizeof(data));
         *type = CreateMediaType(&mediaType);
@@ -269,6 +274,7 @@ private:
     using Clock = std::chrono::steady_clock;
     VideoReader reader_;
     const Profile preferred_;
+    const std::vector<Profile> profiles_;
     Frame frame_;
     CMediaType requested_;
     std::vector<BYTE> nv12_;
@@ -306,7 +312,7 @@ CUnknown* WINAPI CreateCamera(IUnknown* outer, HRESULT* result) {
     return new (std::nothrow) CameraFilter(outer, result, channel, CameraIds[channel]);
 }
 
-HRESULT RegisterCategory(IFilterMapper2* mapper, Channel channel) {
+HRESULT RegisterCategory(IFilterMapper2* mapper, Channel channel, const wchar_t* name) {
     const REGPINTYPES types[] = {{&MEDIATYPE_Video, &Nv12}, {&MEDIATYPE_Video, &MEDIASUBTYPE_YUY2},
         {&MEDIATYPE_Video, &MEDIASUBTYPE_RGB24}};
     const REGFILTERPINS2 pin{REG_PINFLAG_B_OUTPUT, 1, static_cast<UINT>(std::size(types)), types,
@@ -317,17 +323,17 @@ HRESULT RegisterCategory(IFilterMapper2* mapper, Channel channel) {
     filter.cPins2 = 1;
     filter.rgPins2 = &pin;
 
-    return mapper->RegisterFilter(CameraIds[channel], CameraNames[channel], nullptr, &VideoInputCategory, nullptr, &filter);
+    return mapper->RegisterFilter(CameraIds[channel], name, nullptr, &VideoInputCategory, nullptr, &filter);
 }
 
-HRESULT RegisterClass(Channel channel, const wchar_t* module) {
+HRESULT RegisterClass(Channel channel, const wchar_t* module, const wchar_t* name) {
     const auto path = CameraClassPath(channel);
     const auto inproc = path + L"\\InprocServer32";
     const auto set = [](const std::wstring& key, const wchar_t* name, const wchar_t* value) {
         return RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.c_str(), name, REG_SZ, value,
             static_cast<DWORD>((wcslen(value) + 1) * sizeof(wchar_t)));
     };
-    LONG result = set(path, nullptr, CameraNames[channel]);
+    LONG result = set(path, nullptr, name);
     if (result == ERROR_SUCCESS) result = set(inproc, nullptr, module);
     if (result == ERROR_SUCCESS) result = set(inproc, L"ThreadingModel", L"Both");
     return HRESULT_FROM_WIN32(result);
@@ -379,8 +385,9 @@ STDAPI FoniasRegisterCameras(DWORD count) {
         const auto installed = InstalledCameraCount();
         count = std::max(count, static_cast<DWORD>(installed));
         for (Channel channel = 0; SUCCEEDED(result) && channel < count; ++channel) {
-            result = RegisterClass(channel, module);
-            if (SUCCEEDED(result)) result = RegisterCategory(mapper.Get(), channel);
+            const auto name = ReadCameraName(channel);
+            result = RegisterClass(channel, module, name.c_str());
+            if (SUCCEEDED(result)) result = RegisterCategory(mapper.Get(), channel, name.c_str());
             if (FAILED(result)) {
                 for (Channel added = installed; added <= channel; ++added) UnregisterCamera(mapper.Get(), added);
             }
@@ -398,6 +405,47 @@ STDAPI FoniasRegisterCameras(DWORD count) {
 
 STDAPI DllRegisterServer() {
     return FoniasRegisterCameras(DefaultCameraCount);
+}
+
+STDAPI FoniasRenameCamera(DWORD channel, const wchar_t* text) {
+    if (!text || channel >= InstalledCameraCount() || !ValidCameraName(text)) return E_INVALIDARG;
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return initialized;
+    HRESULT result = S_OK;
+    try {
+        for (Channel i = 0, count = InstalledCameraCount(); i < count; ++i) {
+            if (i != channel && CompareStringOrdinal(ReadCameraName(i).c_str(), -1, text, -1, TRUE) == CSTR_EQUAL) {
+                result = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+                break;
+            }
+        }
+        if (SUCCEEDED(result)) {
+            ComPtr<IFilterMapper2> mapper;
+            result = OpenMapper(mapper);
+            wchar_t module[MAX_PATH];
+            const auto length = GetModuleFileNameW(moduleInstance, module, ARRAYSIZE(module));
+            if (!length || length == ARRAYSIZE(module)) result = HRESULT_FROM_WIN32(GetLastError());
+            if (SUCCEEDED(result)) {
+                const auto previous = ReadCameraName(channel);
+                result = RegisterClass(channel, module, text);
+                if (SUCCEEDED(result)) {
+                    result = RegisterCategory(mapper.Get(), channel, text);
+                    if (FAILED(result)) RegisterClass(channel, module, previous.c_str());
+                }
+                if (SUCCEEDED(result)) {
+                    HKEY key{};
+                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, CameraCategoryPath(channel).c_str(), 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+                        result = HRESULT_FROM_WIN32(RegFlushKey(key));
+                        RegCloseKey(key);
+                    }
+                }
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        result = E_OUTOFMEMORY;
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return result;
 }
 
 STDAPI DllUnregisterServer() {

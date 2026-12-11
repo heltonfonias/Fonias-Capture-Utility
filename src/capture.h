@@ -14,6 +14,7 @@ struct Device {
 };
 
 HRESULT EnumerateDevices(std::vector<Device>& devices);
+HRESULT EnumerateCaptureModes(const std::wstring& id, std::vector<VideoMode>& modes);
 
 enum class CaptureState { Idle, Opening, Live, Waiting, Stopping };
 
@@ -21,7 +22,8 @@ struct CaptureStatus {
     CaptureState state;
     HRESULT error;
     Size size;
-    unsigned fps;
+    double fps;
+    bool operator==(const CaptureStatus&) const = default;
 };
 
 class Capture {
@@ -47,7 +49,7 @@ private:
     std::atomic<CaptureState> state_{CaptureState::Idle};
     std::atomic<HRESULT> error_{S_OK};
     std::atomic<int> width_{}, height_{};
-    std::atomic<unsigned> fps_{};
+    std::atomic<double> fps_{};
     std::atomic<bool> stopPending_{};
 };
 

@@ -7,8 +7,11 @@
 namespace fonias {
 
 inline constexpr wchar_t SettingsKey[] = L"Software\\Fonias Capture Utility";
+inline constexpr wchar_t StartupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+inline constexpr wchar_t StartupName[] = L"Fonias Capture";
+inline constexpr size_t MaxCameraName = 60;
 inline constexpr wchar_t SetupMutex[] = L"Global\\FoniasCaptureUtility.Setup";
-inline constexpr DWORD CameraProtocol = 2;
+inline constexpr DWORD CameraProtocol = 3;
 inline constexpr GUID VideoInputCategory = {0x860bb310, 0x5d01, 0x11d0, {0xbd, 0x3b, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86}};
 
 inline constexpr auto CameraIds = [] {
@@ -38,17 +41,43 @@ struct Profile {
     Size size{1280, 720};
     int fps{30};
     PixelFormat format{PixelFormat::Nv12};
+    int fpsDenominator{1};
     bool operator==(const Profile&) const = default;
 };
 
+struct VideoMode {
+    Size size;
+    int numerator;
+    int denominator;
+    bool operator==(const VideoMode&) const = default;
+};
+
+struct CameraSettings {
+    Profile profile;
+    std::wstring input;
+    bool enabled{};
+};
+
+inline VideoMode ModeOf(Profile profile) { return {profile.size, profile.fps, profile.fpsDenominator}; }
+inline double FramesPerSecond(VideoMode mode) { return double(mode.numerator) / mode.denominator; }
+inline int64_t FrameInterval(VideoMode mode) { return 10'000'000LL * mode.denominator / mode.numerator; }
+
+bool ValidMode(VideoMode mode);
 bool ValidProfile(const Profile& profile);
 Profile ReadProfile(Channel channel);
-HRESULT SaveProfile(Channel channel, const Profile& profile);
-std::wstring ReadInput(Channel channel);
-HRESULT SaveInput(Channel channel, const std::wstring& id);
+CameraSettings ReadCameraSettings(Channel channel);
+HRESULT SaveCameraSettings(Channel channel, const CameraSettings& settings);
+std::vector<VideoMode> ReadModes(Channel channel);
+HRESULT SaveModes(Channel channel, const std::vector<VideoMode>& modes);
+std::wstring ReadCameraName(Channel channel);
+bool ValidCameraName(const std::wstring& name);
 std::wstring CameraClassPath(Channel channel);
 std::wstring CameraCategoryPath(Channel channel);
 unsigned InstalledCameraCount();
 DWORD InstalledProtocol();
+bool PreviewEnabled();
+HRESULT SavePreviewEnabled(bool enabled);
+bool StartWithWindows();
+HRESULT SaveStartWithWindows(bool enabled);
 
 }

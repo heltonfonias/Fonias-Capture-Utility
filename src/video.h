@@ -12,8 +12,8 @@ inline constexpr unsigned DefaultCameraCount = 2;
 inline constexpr unsigned MaxCameraCount = 16;
 inline constexpr wchar_t AppMutex[] = L"Local\\FoniasCaptureUtility.Controller.v1";
 inline constexpr wchar_t FilterDll[] = L"FoniasVirtualCamera.dll";
-inline constexpr int MaxWidth = 1920;
-inline constexpr int MaxHeight = 1080;
+inline constexpr int MaxDimension = 8192;
+inline constexpr int MaxPixels = 8192 * 4320;
 
 enum class PixelFormat { Nv12, Yuy2, Rgb24 };
 struct Size {
@@ -56,12 +56,13 @@ public:
     VideoWriter(const VideoWriter&) = delete;
     VideoWriter& operator=(const VideoWriter&) = delete;
     HRESULT Status() const { return status_; }
-    void Write(const Frame& frame);
+    HRESULT Write(const Frame& frame);
     void Clear();
 
 private:
     HANDLE mapping_{};
     SharedVideo* video_{};
+    size_t committed_[3]{};
     HRESULT status_{};
 };
 

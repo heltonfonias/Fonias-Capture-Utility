@@ -8,20 +8,19 @@ namespace fonias {
 namespace {
 
 constexpr unsigned Slots = 3;
-constexpr size_t MaxImageBytes = MaxWidth * MaxHeight * 3 / 2;
+constexpr size_t MaxImageBytes = size_t(MaxPixels) * 3 / 2;
 void RouteName(wchar_t (&name)[72], Channel channel) {
-    swprintf_s(name, L"Local\\FoniasCaptureUtility.Output.v2.%u", channel);
+    swprintf_s(name, L"Local\\FoniasCaptureUtility.Output.v3.%u", channel);
 }
 
 void SourceName(wchar_t (&name)[72], uint64_t id) {
-    swprintf_s(name, L"Local\\FoniasCaptureUtility.Source.v2.%016llx", static_cast<unsigned long long>(id));
+    swprintf_s(name, L"Local\\FoniasCaptureUtility.Source.v3.%016llx", static_cast<unsigned long long>(id));
 }
 
 struct Slot {
     uint32_t sequence;
     Size size;
     ULONGLONG publishedAt;
-    BYTE pixels[MaxImageBytes];
 };
 
 uint32_t Load(const uint32_t& value) {
@@ -53,9 +52,20 @@ struct SharedVideo {
     Slot slots[Slots];
 };
 
+namespace {
+
+constexpr size_t MappingBytes = sizeof(SharedVideo) + Slots * MaxImageBytes;
+
+const BYTE* SlotPixels(const SharedVideo* video, unsigned index) {
+    return reinterpret_cast<const BYTE*>(video + 1) + size_t(index) * MaxImageBytes;
+}
+
+}
+
 bool ValidSize(Size size) {
-    return size.width > 0 && size.height > 0 && size.width <= MaxWidth &&
-        size.height <= MaxHeight && size.width % 2 == 0 && size.height % 2 == 0;
+    return size.width > 0 && size.height > 0 && size.width <= MaxDimension &&
+        size.height <= MaxDimension && size.width * size.height <= MaxPixels &&
+        size.width % 2 == 0 && size.height % 2 == 0;
 }
 
 int ImageBytes(Size size, PixelFormat format) {
@@ -87,12 +97,18 @@ void OutputRoute::SetSource(uint64_t source) {
 VideoWriter::VideoWriter(uint64_t source) {
     wchar_t name[72];
     SourceName(name, source);
-    mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-        static_cast<DWORD>(sizeof(SharedVideo)), name);
+    mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0,
+        static_cast<DWORD>(MappingBytes), name);
     if (mapping_) {
-        video_ = static_cast<SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(SharedVideo)));
+        auto* view = static_cast<SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, MappingBytes));
+        if (view && VirtualAlloc(view, sizeof(SharedVideo), MEM_COMMIT, PAGE_READWRITE)) {
+            video_ = view;
+        } else if (view) {
+            status_ = HRESULT_FROM_WIN32(GetLastError());
+            UnmapViewOfFile(view);
+        }
     }
-    status_ = video_ ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    if (!video_ && SUCCEEDED(status_)) status_ = HRESULT_FROM_WIN32(GetLastError());
     Clear();
 }
 
@@ -102,10 +118,16 @@ VideoWriter::~VideoWriter() {
     if (mapping_) CloseHandle(mapping_);
 }
 
-void VideoWriter::Write(const Frame& frame) {
-    if (!video_ || !ValidSize(frame.size) || frame.pixels.size() != ImageBytes(frame.size, PixelFormat::Nv12)) return;
+HRESULT VideoWriter::Write(const Frame& frame) {
+    if (!video_) return status_;
+    if (!ValidSize(frame.size) || frame.pixels.size() != ImageBytes(frame.size, PixelFormat::Nv12)) return E_INVALIDARG;
     const unsigned next = Load(video_->latest) % Slots;
     auto& slot = video_->slots[next];
+    auto* pixels = const_cast<BYTE*>(SlotPixels(video_, next));
+    if (frame.pixels.size() > committed_[next]) {
+        if (!VirtualAlloc(pixels, frame.pixels.size(), MEM_COMMIT, PAGE_READWRITE)) return HRESULT_FROM_WIN32(GetLastError());
+        committed_[next] = frame.pixels.size();
+    }
 
     // Readers can use read-only views and never block the producer. An odd sequence marks an in-progress copy.
     auto sequence = std::atomic_ref(slot.sequence);
@@ -113,9 +135,10 @@ void VideoWriter::Write(const Frame& frame) {
     sequence.exchange(prior + 1, std::memory_order_acq_rel);
     slot.size = frame.size;
     slot.publishedAt = GetTickCount64();
-    std::memcpy(slot.pixels, frame.pixels.data(), frame.pixels.size());
+    std::memcpy(pixels, frame.pixels.data(), frame.pixels.size());
     sequence.store(prior + 2, std::memory_order_release);
     Store(video_->latest, next + 1);
+    return S_OK;
 }
 
 void VideoWriter::Clear() {
@@ -161,8 +184,9 @@ bool VideoReader::Read(Frame& frame) {
         SourceName(name, source);
         mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
         if (!mapping_) return false;
-        video_ = static_cast<const SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(SharedVideo)));
-        if (!video_) {
+        video_ = static_cast<const SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, MappingBytes));
+        MEMORY_BASIC_INFORMATION header{};
+        if (!video_ || !VirtualQuery(video_, &header, sizeof(header)) || header.State != MEM_COMMIT) {
             CloseSource();
             return false;
         }
@@ -181,7 +205,7 @@ bool VideoReader::Read(Frame& frame) {
             return false;
         }
         frame.pixels.resize(ImageBytes(size, PixelFormat::Nv12));
-        std::memcpy(frame.pixels.data(), slot.pixels, frame.pixels.size());
+        std::memcpy(frame.pixels.data(), SlotPixels(video_, index - 1), frame.pixels.size());
         std::atomic_thread_fence(std::memory_order_acq_rel);
         if (Load(slot.sequence) == sequence && Load(video_->latest) != 0 &&
             std::atomic_ref(*route_).load(std::memory_order_acquire) == source) {
@@ -256,17 +280,50 @@ void ConvertNv12(const BYTE* input, Size size, PixelFormat format, BYTE* output)
     }
 }
 
+namespace {
+
+struct Blend {
+    int first, second, weight;
+};
+
+Blend SampleAt(int index, int output, int input) {
+    const int position = std::clamp(static_cast<int>((int64_t(2 * index + 1) * input * 128 / output) - 128),
+        0, (input - 1) * 256);
+    const int first = position / 256;
+    return {first, std::min(first + 1, input - 1), position % 256};
+}
+
+BYTE BlendValue(const BYTE* first, const BYTE* second, Blend x, int weight, int step) {
+    const int a = first[x.first * step] * (256 - x.weight) + first[x.second * step] * x.weight;
+    const int b = second[x.first * step] * (256 - x.weight) + second[x.second * step] * x.weight;
+    return static_cast<BYTE>((a * (256 - weight) + b * weight + 32768) >> 16);
+}
+
+}
+
 void MakePreview(const Frame& frame, Size size, std::vector<DWORD>& pixels) {
-    std::vector<BYTE> preview(ImageBytes(size, PixelFormat::Nv12));
-    ScaleNv12(frame, size, preview.data());
+    const auto [width, height] = frame.size;
     pixels.resize(size.width * size.height);
-    const BYTE* input = preview.data();
-    const BYTE* chroma = input + size.width * size.height;
+    const BYTE* input = frame.pixels.data();
+    const BYTE* chroma = input + width * height;
+    std::vector<Blend> horizontal(size.width), chromaHorizontal(size.width);
+    for (int x = 0; x < size.width; ++x) {
+        horizontal[x] = SampleAt(x, size.width, width);
+        chromaHorizontal[x] = SampleAt(x, size.width, width / 2);
+    }
     DWORD* output = pixels.data();
     for (int y = 0; y < size.height; ++y) {
-        const BYTE* uv = chroma + y / 2 * size.width;
+        const auto rows = SampleAt(y, size.height, height);
+        const auto uvRows = SampleAt(y, size.height, height / 2);
+        const BYTE* first = input + rows.first * width;
+        const BYTE* second = input + rows.second * width;
+        const BYTE* uvFirst = chroma + uvRows.first * width;
+        const BYTE* uvSecond = chroma + uvRows.second * width;
         for (int x = 0; x < size.width; ++x) {
-            *output++ = Rgb(*input++, uv + (x & ~1), frame.size.height >= 720);
+            const BYTE yValue = BlendValue(first, second, horizontal[x], rows.weight, 1);
+            const BYTE uv[] = {BlendValue(uvFirst, uvSecond, chromaHorizontal[x], uvRows.weight, 2),
+                BlendValue(uvFirst + 1, uvSecond + 1, chromaHorizontal[x], uvRows.weight, 2)};
+            *output++ = Rgb(yValue, uv, height >= 720);
         }
     }
 }

@@ -218,13 +218,17 @@ bool TestFanOut(const wchar_t* dll) {
     {
         IsolatedPreferences settings;
         const Profile preferred{{960, 540}, 25, PixelFormat::Yuy2};
-        Check(SaveProfile(0, preferred), "Save custom camera profile");
-        Check(ReadProfile(0) == preferred && ReadProfile(2) == Profile{} ? S_OK : E_FAIL, "Read independent camera profiles");
+        const CameraSettings config{preferred, L"Test capture input", true};
+        Check(SaveCameraSettings(0, config), "Save camera settings");
+        const auto saved = ReadCameraSettings(0);
+        Check(saved.profile == preferred && saved.input == config.input && saved.enabled && ReadProfile(2) == Profile{}
+            ? S_OK : E_FAIL, "Read independent camera settings");
+        Check(SaveModes(2, {{{3840, 2160}, 30, 1}}), "Save advertised 4K mode");
         Client camera1(module, 0, 64, {960, 540}, PixelFormat::Yuy2, 25, true);
         Client camera2(module, 0, 64, {640, 480}, PixelFormat::Rgb24, 30);
         Client secondPc1(module, 1, 180, {1920, 1080}, PixelFormat::Nv12, 60);
         Client secondPc2(module, 1, 180, {1280, 720}, PixelFormat::Yuy2, 30);
-        Client duplicate(module, 2, 64, {1280, 720}, PixelFormat::Nv12, 30);
+        Client duplicate(module, 2, 64, {3840, 2160}, PixelFormat::Nv12, 30);
         const Counter* counters[] = {&camera1.frames, &camera2.frames, &secondPc1.frames, &secondPc2.frames, &duplicate.frames};
         wchar_t executable[32768];
         GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
@@ -263,9 +267,14 @@ bool Probe(bool capture) {
         for (const auto& device : devices) std::wcout << L"Input: " << device.name << L'\n';
         success = !capture;
         if (capture && !devices.empty()) {
-            const Profile profiles[] = {{{1280, 720}, 30, PixelFormat::Nv12}, {{1920, 1080}, 60, PixelFormat::Nv12}};
+            std::vector<VideoMode> modes;
+            Check(EnumerateCaptureModes(devices.front().id, modes), "Read advertised native modes");
+            std::wcout << L"Driver reports " << modes.size() << L" unique modes.\n";
+            const Profile profiles[] = {{{1280, 720}, 30, PixelFormat::Nv12}, {{1920, 1080}, 60, PixelFormat::Nv12},
+                {{3840, 2160}, 30, PixelFormat::Nv12}};
             success = true;
             for (const auto profile : profiles) {
+                if (std::ranges::find(modes, ModeOf(profile)) == modes.end()) continue;
                 Capture input;
                 OutputRoute route(0), duplicateRoute(2);
                 VideoReader reader(0), duplicate(2);
@@ -282,7 +291,8 @@ bool Probe(bool capture) {
                     const auto status = input.Status();
                     std::wcout << L"Received hardware frame " << frame.size.width << L'x' << frame.size.height
                         << L" @ " << status.fps << L" fps on two routes.\n";
-                    found = frame.size == another.size;
+                    found = frame.size == profile.size && frame.size == another.size &&
+                        std::abs(status.fps - FramesPerSecond(ModeOf(profile))) < 0.1;
                     break;
                 }
                 if (!found) {

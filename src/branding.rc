@@ -1,1 +1,14 @@
+#include <windows.h>
+
 101 ICON "../assets/fonias.ico"
+
+102 DIALOGEX 0, 0, 254, 96
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Rename virtual camera"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Name shown in OBS, Meet, and other apps", -1, 13, 13, 228, 12
+    EDITTEXT 103, 13, 32, 228, 15, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "Save name", IDOK, 127, 64, 61, 18
+    PUSHBUTTON "Cancel", IDCANCEL, 194, 64, 48, 18
+END

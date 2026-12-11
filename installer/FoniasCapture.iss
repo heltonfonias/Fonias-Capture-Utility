@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef PackageDir
   #define PackageDir "..\build\package"
@@ -41,3 +41,16 @@ Name: "{commonprograms}\Fonias Capture"; Filename: "{app}\FoniasCaptureUtility.e
 
 [Run]
 Filename: "{app}\FoniasCaptureUtility.exe"; Description: "Open Fonias Capture"; Flags: postinstall nowait skipifsilent runasoriginaluser
+
+[Code]
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Startup: String;
+begin
+  if (Step = usUninstall) and
+    RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Fonias Capture', Startup) and
+    (CompareText(Startup, '"' + ExpandConstant('{app}\FoniasCaptureUtility.exe') + '"') = 0) then
+  begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Fonias Capture');
+  end;
+end;

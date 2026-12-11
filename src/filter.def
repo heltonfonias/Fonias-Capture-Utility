@@ -4,3 +4,4 @@ EXPORTS
     DllRegisterServer PRIVATE
     DllUnregisterServer PRIVATE
     FoniasRegisterCameras PRIVATE
+    FoniasRenameCamera PRIVATE

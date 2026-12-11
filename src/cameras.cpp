@@ -1,6 +1,8 @@
 #include "cameras.h"
 
 #include <algorithm>
+#include <cstring>
+#include <cwctype>
 #include <iterator>
 #include <objbase.h>
 
@@ -8,6 +10,13 @@ namespace fonias {
 namespace {
 
 const std::wstring Classes = L"SOFTWARE\\Classes\\CLSID\\";
+constexpr DWORD ConfigVersion = 1;
+
+struct StoredSettings {
+    DWORD version;
+    Profile profile;
+    DWORD enabled;
+};
 
 std::wstring GuidString(const GUID& id) {
     wchar_t text[40];
@@ -19,14 +28,19 @@ std::wstring ValueName(Channel channel, const wchar_t* key) {
     return L"Camera" + std::to_wstring(channel + 1) + key;
 }
 
-HRESULT SetPreference(const std::wstring& name, DWORD type, const void* data, DWORD bytes) {
+HRESULT SetUserValue(const wchar_t* path, const std::wstring& name, DWORD type, const void* data, DWORD bytes, bool flush) {
     HKEY key{};
-    const LONG result = RegCreateKeyExW(HKEY_CURRENT_USER, SettingsKey, 0, nullptr, 0,
+    const LONG result = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, 0,
         KEY_SET_VALUE, nullptr, &key, nullptr);
     if (result != ERROR_SUCCESS) return HRESULT_FROM_WIN32(result);
-    const LONG updated = RegSetValueExW(key, name.c_str(), 0, type, static_cast<const BYTE*>(data), bytes);
+    LONG updated = RegSetValueExW(key, name.c_str(), 0, type, static_cast<const BYTE*>(data), bytes);
+    if (updated == ERROR_SUCCESS && flush) updated = RegFlushKey(key);
     RegCloseKey(key);
     return HRESULT_FROM_WIN32(updated);
+}
+
+HRESULT SetPreference(const std::wstring& name, DWORD type, const void* data, DWORD bytes, bool flush = true) {
+    return SetUserValue(SettingsKey, name, type, data, bytes, flush);
 }
 
 std::wstring ReadString(const wchar_t* name) {
@@ -40,27 +54,46 @@ std::wstring ReadString(const wchar_t* name) {
 
 }
 
-bool ValidProfile(const Profile& profile) {
-    return std::ranges::find(Resolutions, profile.size) != std::end(Resolutions) &&
-        std::ranges::find(FrameRates, profile.fps) != std::end(FrameRates) &&
-        std::ranges::find(Formats, profile.format) != std::end(Formats);
+bool ValidMode(VideoMode mode) {
+    return ValidSize(mode.size) && mode.numerator > 0 && mode.denominator > 0 &&
+        FramesPerSecond(mode) >= 1.0 && FramesPerSecond(mode) <= 1000.0;
 }
 
-Profile ReadProfile(Channel channel) {
+bool ValidProfile(const Profile& profile) {
+    return ValidMode(ModeOf(profile)) && std::ranges::find(Formats, profile.format) != std::end(Formats);
+}
+
+static Profile ReadOldProfile(Channel channel) {
     Profile profile;
     DWORD bytes = sizeof(profile);
     const auto key = ValueName(channel, L"Profile");
     if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, key.c_str(), RRF_RT_REG_BINARY,
-        nullptr, &profile, &bytes) != ERROR_SUCCESS || bytes != sizeof(profile) || !ValidProfile(profile)) return {};
+        nullptr, &profile, &bytes) != ERROR_SUCCESS) return {};
+    if (bytes == offsetof(Profile, fpsDenominator)) profile.fpsDenominator = 1;
+    else if (bytes != sizeof(profile)) return {};
+    if (!ValidProfile(profile)) return {};
     return profile;
 }
 
-HRESULT SaveProfile(Channel channel, const Profile& profile) {
-    if (!ValidProfile(profile)) return E_INVALIDARG;
-    return SetPreference(ValueName(channel, L"Profile"), REG_BINARY, &profile, sizeof(profile));
+std::vector<VideoMode> ReadModes(Channel channel) {
+    DWORD bytes{};
+    const auto key = ValueName(channel, L"Modes");
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, key.c_str(), RRF_RT_REG_BINARY,
+        nullptr, nullptr, &bytes) != ERROR_SUCCESS || !bytes || bytes % sizeof(VideoMode) != 0 ||
+        bytes > 32'768 * sizeof(VideoMode)) return {};
+    std::vector<VideoMode> modes(bytes / sizeof(VideoMode));
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, key.c_str(), RRF_RT_REG_BINARY,
+        nullptr, modes.data(), &bytes) != ERROR_SUCCESS || bytes != modes.size() * sizeof(VideoMode)) return {};
+    std::erase_if(modes, [](VideoMode mode) { return !ValidMode(mode); });
+    return modes;
 }
 
-std::wstring ReadInput(Channel channel) {
+HRESULT SaveModes(Channel channel, const std::vector<VideoMode>& modes) {
+    return SetPreference(ValueName(channel, L"Modes"), REG_BINARY, modes.data(),
+        static_cast<DWORD>(modes.size() * sizeof(VideoMode)), false);
+}
+
+static std::wstring ReadOldInput(Channel channel) {
     const auto key = ValueName(channel, L"Input");
     const auto value = ReadString(key.c_str());
     if (!value.empty() || RegGetValueW(HKEY_CURRENT_USER, SettingsKey, key.c_str(),
@@ -69,9 +102,57 @@ std::wstring ReadInput(Channel channel) {
     return {};
 }
 
-HRESULT SaveInput(Channel channel, const std::wstring& id) {
-    return SetPreference(ValueName(channel, L"Input"), REG_SZ, id.c_str(),
-        static_cast<DWORD>((id.size() + 1) * sizeof(wchar_t)));
+CameraSettings ReadCameraSettings(Channel channel) {
+    const auto key = ValueName(channel, L"Settings");
+    DWORD bytes{};
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, key.c_str(), RRF_RT_REG_BINARY, nullptr, nullptr, &bytes) ==
+        ERROR_SUCCESS && bytes >= sizeof(StoredSettings) && bytes <= sizeof(StoredSettings) + 32768 * sizeof(wchar_t) &&
+        (bytes - sizeof(StoredSettings)) % sizeof(wchar_t) == 0) {
+        std::vector<BYTE> data(bytes);
+        if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, key.c_str(), RRF_RT_REG_BINARY, nullptr, data.data(), &bytes) ==
+            ERROR_SUCCESS && bytes == data.size()) {
+            StoredSettings settings{};
+            std::memcpy(&settings, data.data(), sizeof(settings));
+            if (settings.version == ConfigVersion && ValidProfile(settings.profile)) {
+                std::wstring input((bytes - sizeof(settings)) / sizeof(wchar_t), L'\0');
+                std::memcpy(input.data(), data.data() + sizeof(settings), input.size() * sizeof(wchar_t));
+                return {settings.profile, std::move(input), settings.enabled != 0};
+            }
+        }
+    }
+    return {ReadOldProfile(channel), ReadOldInput(channel), false};
+}
+
+Profile ReadProfile(Channel channel) {
+    return ReadCameraSettings(channel).profile;
+}
+
+HRESULT SaveCameraSettings(Channel channel, const CameraSettings& settings) {
+    if (!ValidProfile(settings.profile) || settings.input.size() > 32768) return E_INVALIDARG;
+    const StoredSettings stored{ConfigVersion, settings.profile, settings.enabled};
+    const auto inputBytes = settings.input.size() * sizeof(wchar_t);
+    std::vector<BYTE> data(sizeof(stored) + inputBytes);
+    std::memcpy(data.data(), &stored, sizeof(stored));
+    std::memcpy(data.data() + sizeof(stored), settings.input.data(), inputBytes);
+    return SetPreference(ValueName(channel, L"Settings"), REG_BINARY, data.data(), static_cast<DWORD>(data.size()));
+}
+
+bool ValidCameraName(const std::wstring& name) {
+    return !name.empty() && name.size() <= MaxCameraName && !iswspace(name.front()) &&
+        !iswspace(name.back()) && std::ranges::none_of(name, [](wchar_t value) { return iswcntrl(value); });
+}
+
+std::wstring ReadCameraName(Channel channel) {
+    wchar_t text[MaxCameraName + 1]{};
+    DWORD bytes = sizeof(text);
+    const auto key = CameraCategoryPath(channel);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"FriendlyName", RRF_RT_REG_SZ,
+        nullptr, text, &bytes) == ERROR_SUCCESS && ValidCameraName(text)) {
+        const std::wstring name = text;
+        if (!((channel == 0 && name == L"Fonias Camera") || (channel == 1 && name == L"Fonias Second PC")) ||
+            InstalledProtocol() >= 2) return name;
+    }
+    return CameraNames[channel];
 }
 
 std::wstring CameraClassPath(Channel channel) {
@@ -102,6 +183,42 @@ DWORD InstalledProtocol() {
     DWORD bytes = sizeof(version);
     RegGetValueW(HKEY_LOCAL_MACHINE, SettingsKey, L"CameraProtocol", RRF_RT_REG_DWORD, nullptr, &version, &bytes);
     return version;
+}
+
+bool PreviewEnabled() {
+    DWORD enabled{1};
+    DWORD bytes = sizeof(enabled);
+    RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"PreviewEnabled", RRF_RT_REG_DWORD, nullptr, &enabled, &bytes);
+    return enabled != 0;
+}
+
+HRESULT SavePreviewEnabled(bool enabled) {
+    const DWORD value = enabled;
+    return SetPreference(L"PreviewEnabled", REG_DWORD, &value, sizeof(value));
+}
+
+bool StartWithWindows() {
+    return RegGetValueW(HKEY_CURRENT_USER, StartupKey, StartupName, RRF_RT_REG_SZ,
+        nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+HRESULT SaveStartWithWindows(bool enabled) {
+    if (!enabled) {
+        HKEY key{};
+        LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, StartupKey, 0, KEY_SET_VALUE, &key);
+        if (result == ERROR_SUCCESS) {
+            result = RegDeleteValueW(key, StartupName);
+            if (result == ERROR_SUCCESS) result = RegFlushKey(key);
+            RegCloseKey(key);
+        }
+        return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(result);
+    }
+    wchar_t executable[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+    if (!length || length == ARRAYSIZE(executable)) return HRESULT_FROM_WIN32(GetLastError());
+    const auto command = L"\"" + std::wstring(executable, length) + L"\"";
+    return SetUserValue(StartupKey, StartupName, REG_SZ, command.c_str(),
+        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)), true);
 }
 
 }
