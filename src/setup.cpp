@@ -7,11 +7,62 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <optional>
 #include <string>
 
 namespace {
 
-constexpr wchar_t SetupTitle[] = L"Fonias Capture Utility Setup";
+using namespace fonias;
+
+struct SetupOptions {
+    bool remove{};
+    bool rename{};
+    Channel channel{};
+    std::wstring name;
+    unsigned count{DefaultCameraCount};
+    Language language{ReadLanguage()};
+};
+
+std::optional<unsigned> Number(const wchar_t* text, unsigned limit) {
+    wchar_t* end{};
+    const auto value = wcstoul(text, &end, 10);
+    if (end == text || *end || value > limit) return std::nullopt;
+    return static_cast<unsigned>(value);
+}
+
+bool ParseOptions(SetupOptions& options) {
+    int count{};
+    const std::unique_ptr<wchar_t*, decltype(&LocalFree)> argv(CommandLineToArgvW(GetCommandLineW(), &count), &LocalFree);
+    if (!argv || count < 1) return false;
+    auto** args = argv.get();
+    if (count >= 3 && wcscmp(args[count - 2], L"/lang") == 0) {
+        const auto language = Number(args[count - 1], static_cast<unsigned>(Language::Count) - 1);
+        if (!language) return false;
+        options.language = ParseLanguage(*language);
+        count -= 2;
+    }
+    if (count == 1) return true;
+    if (count == 2 && wcscmp(args[1], L"/uninstall") == 0) {
+        options.remove = true;
+        return true;
+    }
+    if (count == 3 && wcscmp(args[1], L"/count") == 0) {
+        const auto requested = Number(args[2], MaxCameraCount);
+        if (!requested || *requested < DefaultCameraCount) return false;
+        options.count = *requested;
+        return true;
+    }
+    if (count == 4 && wcscmp(args[1], L"/rename") == 0) {
+        const auto slot = Number(args[2], MaxCameraCount);
+        if (!slot || !*slot || !ValidCameraName(args[3])) return false;
+        options.rename = true;
+        options.channel = *slot - 1;
+        options.name = args[3];
+        return true;
+    }
+    return false;
+}
 
 std::filesystem::path InstalledDriverModule() {
     wchar_t module[MAX_PATH]{};
@@ -80,29 +131,9 @@ HRESULT Install(const std::filesystem::path& folder, const std::filesystem::path
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
-    const bool remove = wcscmp(command, L"/uninstall") == 0;
-    const bool rename = wcsncmp(command, L"/rename ", 8) == 0;
-    fonias::Channel channel{};
-    std::wstring name;
-    unsigned count = fonias::DefaultCameraCount;
-    if (rename) {
-        int argc{};
-        auto** args = CommandLineToArgvW(GetCommandLineW(), &argc);
-        if (!args) return 1;
-        wchar_t* end{};
-        const auto slot = argc == 4 ? wcstoul(args[2], &end, 10) : 0;
-        if (slot >= 1 && slot <= fonias::MaxCameraCount && end && !*end) name = args[3];
-        LocalFree(args);
-        if (!fonias::ValidCameraName(name)) return 1;
-        channel = slot - 1;
-    } else if (wcsncmp(command, L"/count ", 7) == 0) {
-        wchar_t* end{};
-        const auto requested = wcstoul(command + 7, &end, 10);
-        if (*end || requested < fonias::DefaultCameraCount || requested > fonias::MaxCameraCount) return 1;
-        count = requested;
-    } else if (*command && !remove) {
-        return 1;
-    }
+    SetupOptions options;
+    if (!ParseOptions(options)) return 1;
+    SelectLanguage(options.language);
     BOOL elevated{};
     SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
     PSID administrators{};
@@ -125,7 +156,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
     const DWORD acquired = WaitForSingleObject(installer, 0);
     if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) {
         CloseHandle(installer);
-        MessageBoxW(nullptr, L"The camera setup is already running.", SetupTitle, MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, Tr(Msg::SetupRunning), Tr(Msg::SetupTitle), MB_OK | MB_ICONINFORMATION);
         return 1;
     }
 
@@ -135,32 +166,29 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         const auto folder = std::filesystem::path(programFiles) / L"Fonias Capture Utility";
         const auto installed = InstalledDriverModule();
         const auto module = installed.empty() ? folder / fonias::FilterDll : installed;
-        if (remove) {
+        if (options.remove) {
             result = InvokeRegistration(module, 0);
             if (SUCCEEDED(result) && !DeleteFileW(module.c_str())) result = HRESULT_FROM_WIN32(GetLastError());
             if (SUCCEEDED(result)) RemoveDirectoryW(folder.c_str());
-        } else if (rename) {
-            result = InvokeRename(module, channel, name);
+        } else if (options.rename) {
+            result = InvokeRename(module, options.channel, options.name);
         } else if (!installed.empty()) {
-            result = InvokeRegistration(module, count);
+            result = InvokeRegistration(module, options.count);
         } else {
-            result = Install(folder, module, count);
+            result = Install(folder, module, options.count);
         }
     }
     CoTaskMemFree(programFiles);
 
     if (SUCCEEDED(result)) {
-        MessageBoxW(nullptr, rename ? L"Camera name saved. Reopen the camera picker in OBS, Meet, or other apps."
-            : remove ? L"The Fonias virtual cameras have been removed."
-            : L"Your Fonias virtual cameras are ready. Reopen any app that already listed your cameras.",
-            SetupTitle, MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, Tr(options.rename ? Msg::NameSaved : options.remove ? Msg::CamerasRemoved : Msg::CamerasReady),
+            Tr(Msg::SetupTitle), MB_OK | MB_ICONINFORMATION);
     } else if (result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-        MessageBoxW(nullptr, L"Another virtual camera already uses that name.", SetupTitle, MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, Tr(Msg::NameExists), Tr(Msg::SetupTitle), MB_OK | MB_ICONINFORMATION);
     } else {
         wchar_t message[240];
-        swprintf_s(message, L"Camera setup failed (0x%08lX). Run the Fonias Capture Utility installer again to repair the camera files.",
-            static_cast<unsigned long>(result));
-        MessageBoxW(nullptr, message, SetupTitle, MB_OK | MB_ICONERROR);
+        swprintf_s(message, Tr(Msg::SetupFailed), static_cast<unsigned long>(result));
+        MessageBoxW(nullptr, message, Tr(Msg::SetupTitle), MB_OK | MB_ICONERROR);
     }
     ReleaseMutex(installer);
     CloseHandle(installer);

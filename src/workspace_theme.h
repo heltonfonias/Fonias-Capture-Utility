@@ -30,12 +30,12 @@ public:
     BrandAssets& operator=(const BrandAssets&) = delete;
 
     bool Draw(HDC dc, int id, RECT bounds, BYTE opacity = 255) const;
-    const wchar_t* FontFace(bool display, bool strong) const;
+    const wchar_t* FontFace(bool display, bool strong, bool chinese) const;
 
 private:
     struct Artwork { HBITMAP bitmap{}; SIZE size{}; };
     std::array<Artwork, BRAND_FRAME - BRAND_LOGO + 1> images_{};
-    std::array<HANDLE, 3> fonts_{};
+    std::array<HANDLE, BRAND_FONT_CHINESE - BRAND_FONT_REGULAR + 1> fonts_{};
 };
 
 void GradientButton(HDC dc, RECT bounds, int radius);

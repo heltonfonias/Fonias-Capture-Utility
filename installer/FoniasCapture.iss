@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.4.1"
+  #define AppVersion "0.5.0"
 #endif
 #ifndef PackageDir
   #define PackageDir "..\build\package"
@@ -39,6 +39,7 @@ Source: "{#PackageDir}\FoniasVirtualCamera.dll"; DestDir: "{app}\camera\{#AppVer
 Source: "{#PackageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\Microsoft-DirectShow-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageDir}\Noto-CJK-OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 Type: files; Name: "{commonprograms}\Fonias Capture.lnk"

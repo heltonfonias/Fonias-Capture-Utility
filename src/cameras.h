@@ -1,6 +1,7 @@
 #pragma once
 
 #include "video.h"
+#include "localization.h"
 
 #include <array>
 
@@ -80,6 +81,8 @@ bool PreviewEnabled();
 HRESULT SavePreviewEnabled(bool enabled);
 bool KeepInTray();
 HRESULT SaveKeepInTray(bool enabled);
+Language ReadLanguage();
+HRESULT SaveLanguage(Language language);
 bool StartWithWindows();
 HRESULT SaveStartWithWindows(bool enabled);
 void MigrateStartupName();

@@ -13,7 +13,7 @@ target_compile_definitions(DirectShowBase PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(DirectShowBase PRIVATE /permissive /Zc:strictStrings- /wd4996)
 target_link_libraries(DirectShowBase PUBLIC strmiids winmm ole32 oleaut32 uuid)
 
-add_library(FoniasVideo STATIC src/video.cpp src/cameras.cpp)
+add_library(FoniasVideo STATIC src/video.cpp src/cameras.cpp src/localization.cpp)
 target_include_directories(FoniasVideo PUBLIC src)
 target_link_libraries(FoniasVideo PUBLIC advapi32 ole32)
 
@@ -47,3 +47,4 @@ install(TARGETS FoniasCaptureUtility FoniasCameraSetup FoniasVirtualCamera RUNTI
 install(FILES README.md DESTINATION .)
 install(FILES third_party/directshow/LICENSE DESTINATION . RENAME Microsoft-DirectShow-LICENSE.txt)
 install(FILES assets/fonts/LICENSE.txt DESTINATION . RENAME Inter-LICENSE.txt)
+install(FILES assets/fonts/Noto-CJK-OFL.txt DESTINATION .)

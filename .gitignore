@@ -1,1 +1,8 @@
 /build/
+/.vs/
+/CMakeUserPresets.json
+/.env
+/.env.*
+*.pfx
+*.p12
+*.key

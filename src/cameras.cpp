@@ -209,15 +209,31 @@ HRESULT SavePreviewEnabled(bool enabled) {
 }
 
 bool KeepInTray() {
-    DWORD enabled{};
+    DWORD enabled{1};
     DWORD bytes = sizeof(enabled);
-    RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"KeepInTray", RRF_RT_REG_DWORD, nullptr, &enabled, &bytes);
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"KeepInTray", RRF_RT_REG_DWORD, nullptr, &enabled, &bytes) != ERROR_SUCCESS) {
+        return true;
+    }
     return enabled != 0;
 }
 
 HRESULT SaveKeepInTray(bool enabled) {
     const DWORD value = enabled;
     return SetPreference(L"KeepInTray", REG_DWORD, &value, sizeof(value));
+}
+
+Language ReadLanguage() {
+    DWORD value{};
+    DWORD bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"InterfaceLanguage", RRF_RT_REG_DWORD, nullptr, &value, &bytes) != ERROR_SUCCESS) {
+        return Language::English;
+    }
+    return ParseLanguage(value);
+}
+
+HRESULT SaveLanguage(Language language) {
+    const auto value = static_cast<DWORD>(language);
+    return SetPreference(L"InterfaceLanguage", REG_DWORD, &value, sizeof(value));
 }
 
 bool StartWithWindows() {

@@ -81,7 +81,7 @@ BrandAssets::BrandAssets(HINSTANCE instance) {
                 static_cast<UINT>(MulDiv(nominal, dpi, 96)));
         }
     }
-    for (int id = BRAND_FONT_REGULAR; id <= BRAND_FONT_DISPLAY; ++id) {
+    for (int id = BRAND_FONT_REGULAR; id <= BRAND_FONT_CHINESE; ++id) {
         const auto font = Resource(instance, id);
         DWORD count{};
         if (font.data) fonts_[id - BRAND_FONT_REGULAR] = AddFontMemResourceEx(font.data, font.size, nullptr, &count);
@@ -93,7 +93,8 @@ BrandAssets::~BrandAssets() {
     for (auto font : fonts_) if (font) RemoveFontMemResourceEx(font);
 }
 
-const wchar_t* BrandAssets::FontFace(bool display, bool strong) const {
+const wchar_t* BrandAssets::FontFace(bool display, bool strong, bool chinese) const {
+    if (chinese) return fonts_[3] ? L"Fonias Interface SC" : L"Microsoft YaHei UI";
     if (display && fonts_[2]) return L"Inter Display";
     if (strong && fonts_[1]) return L"Inter SemiBold";
     return fonts_[0] ? L"Inter" : L"Segoe UI";
