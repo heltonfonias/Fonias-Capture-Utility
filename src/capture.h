@@ -1,6 +1,6 @@
 #pragma once
 
-#include "video.h"
+#include "cameras.h"
 
 #include <atomic>
 #include <string>
@@ -26,21 +26,22 @@ struct CaptureStatus {
 
 class Capture {
 public:
-    explicit Capture(Channel channel);
+    Capture();
     ~Capture();
     Capture(const Capture&) = delete;
     Capture& operator=(const Capture&) = delete;
 
-    HRESULT Start(const std::wstring& id);
+    HRESULT Start(const std::wstring& id, Profile profile);
+    uint64_t SourceKey() const { return source_; }
     void Stop();
     bool Active() const;
     CaptureStatus Status() const;
 
 private:
-    void Run(std::wstring id);
-    HRESULT CaptureDevice(const std::wstring& id, VideoWriter& writer);
+    void Run(std::wstring id, Profile profile);
+    HRESULT CaptureDevice(const std::wstring& id, Profile profile, VideoWriter& writer);
 
-    Channel channel_;
+    uint64_t source_{};
     HANDLE stop_{};
     std::thread worker_;
     std::atomic<CaptureState> state_{CaptureState::Idle};

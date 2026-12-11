@@ -17,6 +17,7 @@ namespace fonias {
 namespace {
 
 constexpr DWORD VideoStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+std::atomic<uint32_t> nextSource{1};
 
 struct TaskMemDeleter {
     void operator()(void* value) const { CoTaskMemFree(value); }
@@ -86,7 +87,7 @@ struct CaptureMode {
     int score;
 };
 
-HRESULT ChooseMode(IMFSourceReader* reader) {
+HRESULT ChooseMode(IMFSourceReader* reader, Profile profile) {
     std::vector<CaptureMode> modes;
     for (DWORD index = 0;; ++index) {
         ComPtr<IMFMediaType> type;
@@ -100,10 +101,12 @@ HRESULT ChooseMode(IMFSourceReader* reader) {
             width < 2 || height < 2 || !numerator || !denominator) continue;
 
         const auto fps = static_cast<int>(std::min(1000.0, double(numerator) / denominator + 0.5));
-        const bool fits = width <= MaxWidth && height <= MaxHeight;
-        const int resolution = static_cast<int>(std::min(width, UINT32(MaxWidth)) * std::min(height, UINT32(MaxHeight)) / 1000);
-        const int score = (fps >= 28 ? 20'000 : 0) + (fits ? 10'000 : 0) + resolution * 3 +
-            std::min(fps, 60) * 20 - (fps > 60 ? 1'500 : 0);
+        const int distance = std::abs(static_cast<int>(std::min(width, 8192u)) - profile.size.width) +
+            std::abs(static_cast<int>(std::min(height, 8192u)) - profile.size.height);
+        const int aspectPenalty = static_cast<int>(std::min(4000.0,
+            std::abs(double(width) / height - double(profile.size.width) / profile.size.height) * 1400));
+        const int frameRatePenalty = std::abs(fps - profile.fps) * 25 + (fps < profile.fps ? 400 : 0);
+        const int score = -distance - aspectPenalty - frameRatePenalty;
         modes.push_back({std::move(type), width, height, numerator, denominator, score});
     }
 
@@ -122,16 +125,20 @@ HRESULT ChooseMode(IMFSourceReader* reader) {
         const double fit = std::min({1.0, double(MaxWidth) / mode.width, double(MaxHeight) / mode.height});
         const auto width = std::max(2u, static_cast<UINT32>(mode.width * fit) & ~1u);
         const auto height = std::max(2u, static_cast<UINT32>(mode.height * fit) & ~1u);
-        const bool above60 = double(mode.numerator) / mode.denominator > 60.0;
+        const bool limitRate = double(mode.numerator) / mode.denominator > profile.fps + 0.5;
         if (FAILED(lastError = output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
             FAILED(lastError = output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12)) ||
             FAILED(lastError = MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width, height)) ||
             FAILED(lastError = MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE,
-                above60 ? 60 : mode.numerator, above60 ? 1 : mode.denominator)) ||
+                limitRate ? static_cast<UINT32>(profile.fps) : mode.numerator, limitRate ? 1 : mode.denominator)) ||
             FAILED(lastError = output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive))) return lastError;
 
         lastError = reader->SetCurrentMediaType(VideoStream, nullptr, output.Get());
         if (SUCCEEDED(lastError)) return S_OK;
+        if (limitRate && SUCCEEDED(MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, mode.numerator, mode.denominator))) {
+            lastError = reader->SetCurrentMediaType(VideoStream, nullptr, output.Get());
+            if (SUCCEEDED(lastError)) return S_OK;
+        }
     }
     return lastError;
 }
@@ -195,13 +202,13 @@ HRESULT EnumerateDevices(std::vector<Device>& devices) {
     for (const auto& device : entries) {
         auto name = AttributeString(device.Get(), MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
         auto id = AttributeString(device.Get(), MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);
-        if (id.empty() || name == CameraName || name == SecondPcName) continue;
+        if (id.empty() || name.starts_with(L"Fonias Virtual Camera ") || name == L"Fonias Camera" || name == L"Fonias Second PC") continue;
         devices.push_back({name.empty() ? L"Capture device" : std::move(name), std::move(id)});
     }
     return S_OK;
 }
 
-Capture::Capture(Channel channel) : channel_(channel), stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+Capture::Capture() : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
 
 Capture::~Capture() {
     Stop();
@@ -209,17 +216,18 @@ Capture::~Capture() {
     if (stop_) CloseHandle(stop_);
 }
 
-HRESULT Capture::Start(const std::wstring& id) {
-    if (id.empty()) return E_INVALIDARG;
+HRESULT Capture::Start(const std::wstring& id, Profile profile) {
+    if (id.empty() || !ValidProfile(profile)) return E_INVALIDARG;
     if (Active()) return HRESULT_FROM_WIN32(ERROR_BUSY);
     if (!stop_) return E_OUTOFMEMORY;
     if (worker_.joinable()) worker_.join();
     if (!ResetEvent(stop_)) return HRESULT_FROM_WIN32(GetLastError());
     stopPending_ = false;
+    source_ = (uint64_t(GetCurrentProcessId()) << 32) | nextSource.fetch_add(1);
     error_ = S_OK;
     state_ = CaptureState::Opening;
     try {
-        worker_ = std::thread(&Capture::Run, this, id);
+        worker_ = std::thread(&Capture::Run, this, id, profile);
     } catch (const std::system_error&) {
         state_ = CaptureState::Idle;
         return E_FAIL;
@@ -244,7 +252,7 @@ CaptureStatus Capture::Status() const {
         error_, {width_, height_}, fps_};
 }
 
-void Capture::Run(std::wstring id) {
+void Capture::Run(std::wstring id, Profile profile) {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(initialized)) {
         error_ = initialized;
@@ -252,13 +260,13 @@ void Capture::Run(std::wstring id) {
         return;
     }
     {
-        VideoWriter writer(channel_);
+        VideoWriter writer(source_);
         error_ = writer.Status();
         if (SUCCEEDED(error_)) {
             try {
                 while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
                     state_ = CaptureState::Opening;
-                    const HRESULT result = CaptureDevice(id, writer);
+                    const HRESULT result = CaptureDevice(id, profile, writer);
                     writer.Clear();
                     if (result == S_OK || stopPending_) break;
                     error_ = result;
@@ -275,7 +283,7 @@ void Capture::Run(std::wstring id) {
     state_ = CaptureState::Idle;
 }
 
-HRESULT Capture::CaptureDevice(const std::wstring& id, VideoWriter& writer) {
+HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWriter& writer) {
     SourceSession session;
     ComPtr<IMFAttributes> attributes;
     HRESULT result = MFCreateAttributes(&attributes, 2);
@@ -295,7 +303,7 @@ HRESULT Capture::CaptureDevice(const std::wstring& id, VideoWriter& writer) {
         FAILED(result = MFCreateSourceReaderFromMediaSource(session.source.Get(), attributes.Get(), &session.reader)) ||
         FAILED(result = session.reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) ||
         FAILED(result = session.reader->SetStreamSelection(VideoStream, TRUE)) ||
-        FAILED(result = ChooseMode(session.reader.Get()))) return result;
+        FAILED(result = ChooseMode(session.reader.Get(), profile))) return result;
 
     Frame frame;
     unsigned frameRate{};

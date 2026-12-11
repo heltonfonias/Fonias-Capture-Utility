@@ -3,7 +3,7 @@
 #include <ksmedia.h>
 #include <wrl/client.h>
 
-#include "video.h"
+#include "cameras.h"
 
 #include <algorithm>
 #include <array>
@@ -16,13 +16,11 @@ using namespace fonias;
 
 namespace {
 
-struct Mode { Size size; int fps; };
-constexpr Mode Modes[] = {{{1280, 720}, 30}, {{1920, 1080}, 30}, {{1920, 1080}, 60},
-    {{1280, 720}, 60}, {{640, 480}, 30}, {{640, 360}, 30}};
-constexpr PixelFormat Formats[] = {PixelFormat::Nv12, PixelFormat::Yuy2, PixelFormat::Rgb24};
 constexpr GUID Nv12 = {MAKEFOURCC('N', 'V', '1', '2'), 0, 0x0010, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
-constexpr int CapabilityCount = std::size(Modes) * std::size(Formats);
+constexpr int ModeCount = std::size(Resolutions) * std::size(FrameRates);
+constexpr int CapabilityCount = ModeCount * std::size(Formats);
 constexpr REFERENCE_TIME TicksPerSecond = 10'000'000;
+HINSTANCE moduleInstance{};
 
 const GUID& Subtype(PixelFormat format) {
     if (format == PixelFormat::Nv12) return Nv12;
@@ -30,17 +28,25 @@ const GUID& Subtype(PixelFormat format) {
     return MEDIASUBTYPE_RGB24;
 }
 
-HRESULT MediaTypeAt(int index, CMediaType& type) {
-    if (index < 0) return E_INVALIDARG;
-    if (index >= CapabilityCount) return VFW_S_NO_MORE_ITEMS;
-    const auto [size, fps] = Modes[index % std::size(Modes)];
-    const auto format = Formats[index / std::size(Modes)];
+Profile ProfileAt(int index, Profile preferred) {
+    if (index == 0) return preferred;
+    const auto resolution = std::ranges::find(Resolutions, preferred.size) - std::begin(Resolutions);
+    const auto rate = std::ranges::find(FrameRates, preferred.fps) - std::begin(FrameRates);
+    const auto format = std::ranges::find(Formats, preferred.format) - std::begin(Formats);
+    const auto preferredIndex = resolution * std::size(FrameRates) + rate;
+    const unsigned remainder = index <= preferredIndex ? index - 1 : index;
+    return {Resolutions[(remainder % ModeCount) / std::size(FrameRates)], FrameRates[remainder % std::size(FrameRates)],
+        Formats[(format + remainder / ModeCount) % std::size(Formats)]};
+}
+
+HRESULT CreateType(Profile profile, CMediaType& type) {
+    const auto [size, fps, format] = profile;
     auto* info = reinterpret_cast<VIDEOINFOHEADER*>(type.AllocFormatBuffer(sizeof(VIDEOINFOHEADER)));
     if (!info) return E_OUTOFMEMORY;
     *info = {};
     const auto bytes = ImageBytes(size, format);
     info->AvgTimePerFrame = TicksPerSecond / fps;
-    info->dwBitRate = bytes * fps * 8;
+    info->dwBitRate = static_cast<DWORD>(bytes) * fps * 8;
     auto& bitmap = info->bmiHeader;
     bitmap.biSize = sizeof(BITMAPINFOHEADER);
     bitmap.biWidth = size.width;
@@ -60,7 +66,7 @@ HRESULT MediaTypeAt(int index, CMediaType& type) {
 class CameraPin final : public CSourceStream, public IAMStreamConfig, public IKsPropertySet {
 public:
     CameraPin(HRESULT* result, CSource* parent, Channel channel)
-        : CSourceStream(L"Fonias video", result, parent, L"Capture"), reader_(channel) {}
+        : CSourceStream(L"Fonias video", result, parent, L"Capture"), reader_(channel), preferred_(ReadProfile(channel)) {}
 
     DECLARE_IUNKNOWN;
 
@@ -72,19 +78,21 @@ public:
 
     HRESULT GetMediaType(int position, CMediaType* type) override {
         CAutoLock lock(m_pFilter->pStateLock());
-        if (!requested_.IsValid()) return MediaTypeAt(position, *type);
         if (position < 0) return E_INVALIDARG;
-        return position == 0 ? type->Set(requested_) : VFW_S_NO_MORE_ITEMS;
+        if (requested_.IsValid()) return position == 0 ? type->Set(requested_) : VFW_S_NO_MORE_ITEMS;
+        if (position >= CapabilityCount) return VFW_S_NO_MORE_ITEMS;
+        return CreateType(ProfileAt(position, preferred_), *type);
     }
 
     HRESULT CheckMediaType(const CMediaType* type) override {
         if (*type->Type() != MEDIATYPE_Video || *type->FormatType() != FORMAT_VideoInfo ||
             type->FormatLength() < sizeof(VIDEOINFOHEADER) || !type->Format()) return VFW_E_TYPE_NOT_ACCEPTED;
         const auto& info = *reinterpret_cast<const VIDEOINFOHEADER*>(type->Format());
+        const Size size{info.bmiHeader.biWidth, info.bmiHeader.biHeight};
+        if (std::ranges::find(Resolutions, size) == std::end(Resolutions)) return VFW_E_TYPE_NOT_ACCEPTED;
         for (const auto format : Formats) {
             if (*type->Subtype() != Subtype(format)) continue;
-            for (const auto& [size, fps] : Modes) {
-                if (size.width != info.bmiHeader.biWidth || size.height != info.bmiHeader.biHeight) continue;
+            for (const int fps : FrameRates) {
                 const auto interval = TicksPerSecond / fps;
                 const auto compression = format == PixelFormat::Rgb24 ? BI_RGB : Subtype(format).Data1;
                 if (info.AvgTimePerFrame >= interval - 1 && info.AvgTimePerFrame <= interval + 1 &&
@@ -105,7 +113,7 @@ public:
             if (FAILED(result)) return result;
             if (CheckMediaType(&proposed) != S_OK) return VFW_E_INVALIDMEDIATYPE;
         } else if (IsConnected()) {
-            const HRESULT result = MediaTypeAt(0, proposed);
+            const HRESULT result = CreateType(preferred_, proposed);
             if (FAILED(result)) return result;
         }
 
@@ -153,18 +161,20 @@ public:
     STDMETHODIMP GetStreamCaps(int index, AM_MEDIA_TYPE** type, BYTE* caps) override {
         if (!type || !caps) return E_POINTER;
         *type = nullptr;
+        if (index < 0) return E_INVALIDARG;
+        if (index >= CapabilityCount) return S_FALSE;
         CMediaType mediaType;
-        const HRESULT result = MediaTypeAt(index, mediaType);
-        if (result == VFW_S_NO_MORE_ITEMS) return S_FALSE;
+        const auto profile = ProfileAt(index, preferred_);
+        const HRESULT result = CreateType(profile, mediaType);
         if (FAILED(result)) return result;
-        const auto [size, fps] = Modes[index % std::size(Modes)];
+        const auto [size, fps, format] = profile;
         const auto* info = reinterpret_cast<const VIDEOINFOHEADER*>(mediaType.Format());
         VIDEO_STREAM_CONFIG_CAPS data{};
         data.guid = FORMAT_VideoInfo;
         data.InputSize = data.MinCroppingSize = data.MaxCroppingSize =
             data.MinOutputSize = data.MaxOutputSize = {size.width, size.height};
         data.MinFrameInterval = data.MaxFrameInterval = TicksPerSecond / fps;
-        data.MinBitsPerSecond = data.MaxBitsPerSecond = info->dwBitRate;
+        data.MinBitsPerSecond = data.MaxBitsPerSecond = static_cast<LONG>(std::min(info->dwBitRate, DWORD(LONG_MAX)));
         std::memcpy(caps, &data, sizeof(data));
         *type = CreateMediaType(&mediaType);
         return *type ? S_OK : E_OUTOFMEMORY;
@@ -258,6 +268,7 @@ private:
 
     using Clock = std::chrono::steady_clock;
     VideoReader reader_;
+    const Profile preferred_;
     Frame frame_;
     CMediaType requested_;
     std::vector<BYTE> nv12_;
@@ -272,8 +283,12 @@ private:
 class CameraFilter final : public CSource, public IAMFilterMiscFlags {
 public:
     CameraFilter(IUnknown* outer, HRESULT* result, Channel channel, const GUID& id)
-        : CSource(L"Fonias virtual camera", outer, id, result) {
-        if (!new (std::nothrow) CameraPin(result, this, channel)) *result = E_OUTOFMEMORY;
+        : CSource(CameraNames[channel], outer, id, result) {
+        try {
+            if (!new (std::nothrow) CameraPin(result, this, channel)) *result = E_OUTOFMEMORY;
+        } catch (const std::bad_alloc&) {
+            *result = E_OUTOFMEMORY;
+        }
     }
 
     DECLARE_IUNKNOWN;
@@ -286,20 +301,12 @@ public:
     STDMETHODIMP_(ULONG) GetMiscFlags() override { return AM_FILTER_MISC_FLAGS_IS_SOURCE; }
 };
 
+template<Channel channel>
 CUnknown* WINAPI CreateCamera(IUnknown* outer, HRESULT* result) {
-    return new (std::nothrow) CameraFilter(outer, result, Channel::Camera, CameraId);
+    return new (std::nothrow) CameraFilter(outer, result, channel, CameraIds[channel]);
 }
 
-CUnknown* WINAPI CreateSecondPc(IUnknown* outer, HRESULT* result) {
-    return new (std::nothrow) CameraFilter(outer, result, Channel::SecondPc, SecondPcId);
-}
-
-HRESULT UpdateCategory(bool add) {
-    ComPtr<IFilterMapper2> mapper;
-    const HRESULT initialized = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&mapper));
-    if (FAILED(initialized)) return initialized;
-
+HRESULT RegisterCategory(IFilterMapper2* mapper, Channel channel) {
     const REGPINTYPES types[] = {{&MEDIATYPE_Video, &Nv12}, {&MEDIATYPE_Video, &MEDIASUBTYPE_YUY2},
         {&MEDIATYPE_Video, &MEDIASUBTYPE_RGB24}};
     const REGFILTERPINS2 pin{REG_PINFLAG_B_OUTPUT, 1, static_cast<UINT>(std::size(types)), types,
@@ -310,49 +317,106 @@ HRESULT UpdateCategory(bool add) {
     filter.cPins2 = 1;
     filter.rgPins2 = &pin;
 
-    HRESULT result = S_OK;
-    for (const auto id : {&CameraId, &SecondPcId}) {
-        const auto name = id == &CameraId ? CameraName : SecondPcName;
-        HRESULT entry = add ? mapper->RegisterFilter(*id, name, nullptr, &CLSID_VideoInputDeviceCategory, nullptr, &filter)
-            : mapper->UnregisterFilter(&CLSID_VideoInputDeviceCategory, nullptr, *id);
-        if (!add && entry == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) entry = S_OK;
-        if (FAILED(entry) && SUCCEEDED(result)) result = entry;
-    }
-    return result;
+    return mapper->RegisterFilter(CameraIds[channel], CameraNames[channel], nullptr, &VideoInputCategory, nullptr, &filter);
+}
+
+HRESULT RegisterClass(Channel channel, const wchar_t* module) {
+    const auto path = CameraClassPath(channel);
+    const auto inproc = path + L"\\InprocServer32";
+    const auto set = [](const std::wstring& key, const wchar_t* name, const wchar_t* value) {
+        return RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.c_str(), name, REG_SZ, value,
+            static_cast<DWORD>((wcslen(value) + 1) * sizeof(wchar_t)));
+    };
+    LONG result = set(path, nullptr, CameraNames[channel]);
+    if (result == ERROR_SUCCESS) result = set(inproc, nullptr, module);
+    if (result == ERROR_SUCCESS) result = set(inproc, L"ThreadingModel", L"Both");
+    return HRESULT_FROM_WIN32(result);
+}
+
+HRESULT UnregisterCamera(IFilterMapper2* mapper, Channel channel) {
+    const auto category = mapper->UnregisterFilter(&VideoInputCategory, nullptr, CameraIds[channel]);
+    const auto removed = RegDeleteTreeW(HKEY_LOCAL_MACHINE, CameraClassPath(channel).c_str());
+    if (FAILED(category) && category != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) &&
+        category != HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) return category;
+    return removed == ERROR_FILE_NOT_FOUND || removed == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(removed);
+}
+
+HRESULT OpenMapper(ComPtr<IFilterMapper2>& mapper) {
+    return CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mapper));
 }
 
 } // namespace
 
 CFactoryTemplate g_Templates[] = {
-    {CameraName, &CameraId, CreateCamera, nullptr, nullptr},
-    {SecondPcName, &SecondPcId, CreateSecondPc, nullptr, nullptr},
+#define FONIAS_CAMERA(i) {CameraNames[i], &CameraIds[i], CreateCamera<i>, nullptr, nullptr}
+    FONIAS_CAMERA(0), FONIAS_CAMERA(1), FONIAS_CAMERA(2), FONIAS_CAMERA(3),
+    FONIAS_CAMERA(4), FONIAS_CAMERA(5), FONIAS_CAMERA(6), FONIAS_CAMERA(7),
+    FONIAS_CAMERA(8), FONIAS_CAMERA(9), FONIAS_CAMERA(10), FONIAS_CAMERA(11),
+    FONIAS_CAMERA(12), FONIAS_CAMERA(13), FONIAS_CAMERA(14), FONIAS_CAMERA(15),
+#undef FONIAS_CAMERA
 };
+static_assert(std::size(g_Templates) == MaxCameraCount);
 int g_cTemplates = static_cast<int>(std::size(g_Templates));
 
 extern "C" BOOL WINAPI _DllEntryPoint(HINSTANCE instance, ULONG reason, LPVOID reserved);
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) moduleInstance = instance;
     return _DllEntryPoint(instance, reason, reserved);
 }
 
-STDAPI DllRegisterServer() {
+STDAPI FoniasRegisterCameras(DWORD count) {
+    if (count < DefaultCameraCount || count > MaxCameraCount) return E_INVALIDARG;
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return initialized;
-    HRESULT result = AMovieDllRegisterServer2(TRUE);
-    if (SUCCEEDED(result)) result = UpdateCategory(true);
-    if (FAILED(result)) {
-        UpdateCategory(false);
-        AMovieDllRegisterServer2(FALSE);
+    HRESULT result = S_OK;
+    try {
+        ComPtr<IFilterMapper2> mapper;
+        result = OpenMapper(mapper);
+        wchar_t module[MAX_PATH];
+        const auto length = GetModuleFileNameW(moduleInstance, module, ARRAYSIZE(module));
+        if (!length || length == ARRAYSIZE(module)) result = HRESULT_FROM_WIN32(GetLastError());
+        const auto installed = InstalledCameraCount();
+        count = std::max(count, static_cast<DWORD>(installed));
+        for (Channel channel = 0; SUCCEEDED(result) && channel < count; ++channel) {
+            result = RegisterClass(channel, module);
+            if (SUCCEEDED(result)) result = RegisterCategory(mapper.Get(), channel);
+            if (FAILED(result)) {
+                for (Channel added = installed; added <= channel; ++added) UnregisterCamera(mapper.Get(), added);
+            }
+        }
+        if (SUCCEEDED(result)) {
+            result = HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_LOCAL_MACHINE, SettingsKey, L"CameraProtocol", REG_DWORD,
+                &CameraProtocol, sizeof(CameraProtocol)));
+        }
+    } catch (const std::bad_alloc&) {
+        result = E_OUTOFMEMORY;
     }
     if (SUCCEEDED(initialized)) CoUninitialize();
     return result;
 }
 
+STDAPI DllRegisterServer() {
+    return FoniasRegisterCameras(DefaultCameraCount);
+}
+
 STDAPI DllUnregisterServer() {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return initialized;
-    const HRESULT category = UpdateCategory(false);
-    const HRESULT classes = AMovieDllRegisterServer2(FALSE);
+    HRESULT result = S_OK;
+    try {
+        ComPtr<IFilterMapper2> mapper;
+        result = OpenMapper(mapper);
+        if (SUCCEEDED(result)) {
+            for (Channel channel = 0; channel < MaxCameraCount; ++channel) {
+                const HRESULT removed = UnregisterCamera(mapper.Get(), channel);
+                if (FAILED(removed) && SUCCEEDED(result)) result = removed;
+            }
+            if (SUCCEEDED(result)) RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SettingsKey, L"CameraProtocol");
+        }
+    } catch (const std::bad_alloc&) {
+        result = E_OUTOFMEMORY;
+    }
     if (SUCCEEDED(initialized)) CoUninitialize();
-    return FAILED(category) ? category : classes;
+    return result;
 }

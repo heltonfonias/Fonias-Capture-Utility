@@ -13,8 +13,9 @@ target_compile_definitions(DirectShowBase PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(DirectShowBase PRIVATE /permissive /Zc:strictStrings- /wd4996)
 target_link_libraries(DirectShowBase PUBLIC strmiids winmm ole32 oleaut32 uuid)
 
-add_library(FoniasVideo STATIC src/video.cpp)
+add_library(FoniasVideo STATIC src/video.cpp src/cameras.cpp)
 target_include_directories(FoniasVideo PUBLIC src)
+target_link_libraries(FoniasVideo PUBLIC advapi32 ole32)
 
 add_library(FoniasVirtualCamera SHARED src/filter.cpp src/filter.def)
 target_link_libraries(FoniasVirtualCamera PRIVATE FoniasVideo DirectShowBase)
@@ -22,11 +23,11 @@ target_link_libraries(FoniasVirtualCamera PRIVATE FoniasVideo DirectShowBase)
 add_library(FoniasCapture STATIC src/capture.cpp)
 target_link_libraries(FoniasCapture PUBLIC FoniasVideo mfplat mf mfreadwrite mfuuid ole32)
 
-add_executable(FoniasCaptureUtility WIN32 src/app.cpp src/app.manifest)
-target_link_libraries(FoniasCaptureUtility PRIVATE FoniasCapture comctl32 shell32 shlwapi advapi32 gdi32)
+add_executable(FoniasCaptureUtility WIN32 src/app.cpp src/app.manifest src/branding.rc)
+target_link_libraries(FoniasCaptureUtility PRIVATE FoniasCapture comctl32 shell32 gdi32 dwmapi msimg32)
 
-add_executable(FoniasCameraSetup WIN32 src/setup.cpp)
-target_link_libraries(FoniasCameraSetup PRIVATE shell32 ole32 advapi32)
+add_executable(FoniasCameraSetup WIN32 src/setup.cpp src/branding.rc)
+target_link_libraries(FoniasCameraSetup PRIVATE FoniasVideo shell32)
 
 foreach(target FoniasVideo FoniasVirtualCamera FoniasCapture FoniasCaptureUtility FoniasCameraSetup)
     target_compile_definitions(${target} PRIVATE NOMINMAX)

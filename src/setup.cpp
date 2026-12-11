@@ -2,29 +2,46 @@
 #include <shlobj.h>
 #include <shellapi.h>
 
-#include "video.h"
+#include "cameras.h"
 
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
 
-HRESULT InvokeRegistration(const std::filesystem::path& module, bool remove) {
+HRESULT InvokeRegistration(const std::filesystem::path& module, unsigned count) {
     const HMODULE dll = LoadLibraryExW(module.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
     if (!dll) return HRESULT_FROM_WIN32(GetLastError());
-    using Register = HRESULT (STDAPICALLTYPE*)();
-    const auto entry = reinterpret_cast<Register>(GetProcAddress(dll, remove ? "DllUnregisterServer" : "DllRegisterServer"));
-    const HRESULT result = entry ? entry() : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    HRESULT result = HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (!count) {
+        using Unregister = HRESULT (STDAPICALLTYPE*)();
+        const auto entry = reinterpret_cast<Unregister>(GetProcAddress(dll, "DllUnregisterServer"));
+        if (entry) result = entry();
+    } else {
+        using Register = HRESULT (STDAPICALLTYPE*)(DWORD);
+        const auto entry = reinterpret_cast<Register>(GetProcAddress(dll, "FoniasRegisterCameras"));
+        if (entry) result = entry(count);
+    }
     FreeLibrary(dll);
     return result;
 }
 
-HRESULT Install(const std::filesystem::path& folder, const std::filesystem::path& module) {
+bool Identical(const std::filesystem::path& first, const std::filesystem::path& second) {
+    std::ifstream a(first, std::ios::binary);
+    std::ifstream b(second, std::ios::binary);
+    if (!a || !b) return false;
+    return std::ranges::equal(std::istreambuf_iterator<char>(a), std::istreambuf_iterator<char>(),
+        std::istreambuf_iterator<char>(b), std::istreambuf_iterator<char>());
+}
+
+HRESULT Install(const std::filesystem::path& folder, const std::filesystem::path& module, unsigned count) {
     wchar_t executable[32768];
     const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
     if (!length || length == ARRAYSIZE(executable)) return HRESULT_FROM_WIN32(GetLastError());
     const auto source = std::filesystem::path(executable).parent_path() / fonias::FilterDll;
-    if (source == module) return InvokeRegistration(module, false);
+    if (source == module || Identical(source, module)) return InvokeRegistration(module, count);
 
     if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
         return HRESULT_FROM_WIN32(GetLastError());
@@ -36,13 +53,22 @@ HRESULT Install(const std::filesystem::path& folder, const std::filesystem::path
         DeleteFileW(staging.c_str());
         return result;
     }
-    return InvokeRegistration(module, false);
+    return InvokeRegistration(module, count);
 }
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
     const bool remove = wcscmp(command, L"/uninstall") == 0;
+    unsigned count = fonias::DefaultCameraCount;
+    if (wcsncmp(command, L"/count ", 7) == 0) {
+        wchar_t* end{};
+        const auto requested = wcstoul(command + 7, &end, 10);
+        if (*end || requested < fonias::DefaultCameraCount || requested > fonias::MaxCameraCount) return 1;
+        count = requested;
+    } else if (*command && !remove) {
+        return 1;
+    }
     BOOL elevated{};
     SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
     PSID administrators{};
@@ -56,8 +82,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
         if (!length || length == ARRAYSIZE(executable)) return 1;
         const auto started = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"runas", executable,
-            remove ? L"/uninstall" : nullptr, nullptr, SW_SHOWNORMAL));
+            command, nullptr, SW_SHOWNORMAL));
         return started > 32 ? 0 : 1;
+    }
+
+    const HANDLE installer = CreateMutexW(nullptr, FALSE, fonias::SetupMutex);
+    if (!installer) return 1;
+    const DWORD acquired = WaitForSingleObject(installer, 0);
+    if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) {
+        CloseHandle(installer);
+        MessageBoxW(nullptr, L"Another Fonias camera setup is running.", L"Fonias Camera Setup", MB_OK | MB_ICONINFORMATION);
+        return 1;
     }
 
     PWSTR programFiles{};
@@ -66,18 +101,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         const auto folder = std::filesystem::path(programFiles) / L"Fonias Capture Utility";
         const auto module = folder / fonias::FilterDll;
         if (remove) {
-            result = InvokeRegistration(module, true);
+            result = InvokeRegistration(module, 0);
             if (SUCCEEDED(result) && !DeleteFileW(module.c_str())) result = HRESULT_FROM_WIN32(GetLastError());
             if (SUCCEEDED(result)) RemoveDirectoryW(folder.c_str());
         } else {
-            result = Install(folder, module);
+            result = Install(folder, module, count);
         }
     }
     CoTaskMemFree(programFiles);
 
     if (SUCCEEDED(result)) {
         MessageBoxW(nullptr, remove ? L"The Fonias virtual cameras have been removed."
-            : L"Fonias Camera and Fonias Second PC are installed. Reopen any app that already listed your cameras.",
+            : L"Your Fonias virtual cameras are ready. Reopen any app that already listed your cameras.",
             L"Fonias Camera Setup", MB_OK | MB_ICONINFORMATION);
     } else {
         wchar_t message[240];
@@ -85,5 +120,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
             static_cast<unsigned long>(result));
         MessageBoxW(nullptr, message, L"Fonias Camera Setup", MB_OK | MB_ICONERROR);
     }
+    ReleaseMutex(installer);
+    CloseHandle(installer);
     return SUCCEEDED(result) ? 0 : 1;
 }

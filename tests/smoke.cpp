@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
@@ -92,13 +93,13 @@ private:
 
 class Client {
 public:
-    Client(HMODULE module, const GUID& id, BYTE expected, Size size, PixelFormat format, int capability)
+    Client(HMODULE module, Channel channel, BYTE expected, Size size, PixelFormat format, int fps, bool defaultMode = false)
         : frames(expected, size, format) {
         using GetFactory = HRESULT (STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
         const auto factoryFunction = reinterpret_cast<GetFactory>(GetProcAddress(module, "DllGetClassObject"));
         if (!factoryFunction) Check(E_FAIL, "Load COM factory");
         ComPtr<IClassFactory> factory;
-        Check(factoryFunction(id, IID_PPV_ARGS(&factory)), "Get COM factory");
+        Check(factoryFunction(CameraIds[channel], IID_PPV_ARGS(&factory)), "Get COM factory");
         ComPtr<IBaseFilter> source, sink, grabber;
         Check(factory->CreateInstance(nullptr, IID_PPV_ARGS(&source)), "Create camera filter");
         Check(CoCreateInstance(SampleGrabberId, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&grabber)), "Create sample grabber");
@@ -125,15 +126,27 @@ public:
 
         ComPtr<IAMStreamConfig> stream;
         Check(capture.As(&stream), "Get stream configuration");
-        VIDEO_STREAM_CONFIG_CAPS caps{};
-        AM_MEDIA_TYPE* type{};
-        const HRESULT capabilityResult = stream->GetStreamCaps(capability, &type, reinterpret_cast<BYTE*>(&caps));
-        Check(capabilityResult == S_OK && type ? S_OK : E_FAIL, "Get camera capability");
-        const HRESULT setFormat = stream->SetFormat(type);
-        CoTaskMemFree(type->pbFormat);
-        if (type->pUnk) type->pUnk->Release();
-        CoTaskMemFree(type);
-        Check(setFormat, "Set requested format");
+        int count{}, capBytes{};
+        Check(stream->GetNumberOfCapabilities(&count, &capBytes), "Count supported camera profiles");
+        bool matched = false;
+        for (int i = 0; i < (defaultMode ? 1 : count); ++i) {
+            VIDEO_STREAM_CONFIG_CAPS caps{};
+            AM_MEDIA_TYPE* type{};
+            const HRESULT result = stream->GetStreamCaps(i, &type, reinterpret_cast<BYTE*>(&caps));
+            Check(result == S_OK && type ? S_OK : E_FAIL, "Get camera capability");
+            const auto& info = *reinterpret_cast<const VIDEOINFOHEADER*>(type->pbFormat);
+            const DWORD fourcc = format == PixelFormat::Nv12 ? MAKEFOURCC('N', 'V', '1', '2')
+                : format == PixelFormat::Yuy2 ? MAKEFOURCC('Y', 'U', 'Y', '2') : BI_RGB;
+            matched = info.bmiHeader.biWidth == size.width && info.bmiHeader.biHeight == size.height &&
+                info.bmiHeader.biCompression == fourcc && info.AvgTimePerFrame == 10'000'000 / fps;
+            const HRESULT setFormat = matched && !defaultMode ? stream->SetFormat(type) : S_OK;
+            CoTaskMemFree(type->pbFormat);
+            if (type->pUnk) type->pUnk->Release();
+            CoTaskMemFree(type);
+            Check(setFormat, "Set requested format");
+            if (matched) break;
+        }
+        Check(matched ? S_OK : E_FAIL, "Match requested camera profile");
 
         Check(graph_->ConnectDirect(capture.Get(), grabberIn.Get(), nullptr), "Connect camera to grabber");
         Check(graph_->ConnectDirect(grabberOut.Get(), sinkIn.Get(), nullptr), "Connect grabber to sink");
@@ -156,14 +169,20 @@ private:
     ComPtr<IMediaControl> control_;
 };
 
-int Publish() {
-    VideoWriter camera(Channel::Camera), secondPc(Channel::SecondPc);
-    if (FAILED(camera.Status()) || FAILED(secondPc.Status())) return 1;
+int Publish(unsigned seconds) {
+    constexpr uint64_t sourceA = 0x12340001, sourceB = 0x12340002;
+    OutputRoute cameraRoute(0), secondPcRoute(1), duplicateRoute(2);
+    VideoWriter camera(sourceA), secondPc(sourceB);
+    if (FAILED(camera.Status()) || FAILED(secondPc.Status()) || FAILED(cameraRoute.Status()) ||
+        FAILED(secondPcRoute.Status()) || FAILED(duplicateRoute.Status())) return 1;
+    cameraRoute.SetSource(sourceA);
+    secondPcRoute.SetSource(sourceB);
+    duplicateRoute.SetSource(sourceA);
     Frame cameraFrame{{1280, 720}, std::vector<BYTE>(ImageBytes({1280, 720}, PixelFormat::Nv12), 128)};
     Frame pcFrame = cameraFrame;
     std::fill_n(cameraFrame.pixels.begin(), 1280 * 720, 64);
     std::fill_n(pcFrame.pixels.begin(), 1280 * 720, 180);
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (std::chrono::steady_clock::now() < deadline) {
         camera.Write(cameraFrame);
         secondPc.Write(pcFrame);
@@ -172,16 +191,41 @@ int Publish() {
     return 0;
 }
 
+class IsolatedPreferences {
+public:
+    IsolatedPreferences() {
+        path_ = L"Software\\FoniasCaptureTest-" + std::to_wstring(GetCurrentProcessId());
+        Check(HRESULT_FROM_WIN32(RegCreateKeyExW(HKEY_CURRENT_USER, path_.c_str(), 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, nullptr, &key_, nullptr)), "Create isolated preferences");
+        Check(HRESULT_FROM_WIN32(RegOverridePredefKey(HKEY_CURRENT_USER, key_)), "Isolate preferences");
+    }
+
+    ~IsolatedPreferences() {
+        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        RegCloseKey(key_);
+        RegDeleteTreeW(HKEY_CURRENT_USER, path_.c_str());
+    }
+
+private:
+    HKEY key_{};
+    std::wstring path_;
+};
+
 bool TestFanOut(const wchar_t* dll) {
     const HMODULE module = LoadLibraryW(dll);
     if (!module) Check(HRESULT_FROM_WIN32(GetLastError()), "Load camera DLL");
     bool passed = false;
     {
-        Client camera1(module, CameraId, 64, {1280, 720}, PixelFormat::Nv12, 0);
-        Client camera2(module, CameraId, 64, {640, 480}, PixelFormat::Rgb24, 16);
-        Client secondPc1(module, SecondPcId, 180, {1920, 1080}, PixelFormat::Nv12, 2);
-        Client secondPc2(module, SecondPcId, 180, {1280, 720}, PixelFormat::Yuy2, 6);
-        const Counter* counters[] = {&camera1.frames, &camera2.frames, &secondPc1.frames, &secondPc2.frames};
+        IsolatedPreferences settings;
+        const Profile preferred{{960, 540}, 25, PixelFormat::Yuy2};
+        Check(SaveProfile(0, preferred), "Save custom camera profile");
+        Check(ReadProfile(0) == preferred && ReadProfile(2) == Profile{} ? S_OK : E_FAIL, "Read independent camera profiles");
+        Client camera1(module, 0, 64, {960, 540}, PixelFormat::Yuy2, 25, true);
+        Client camera2(module, 0, 64, {640, 480}, PixelFormat::Rgb24, 30);
+        Client secondPc1(module, 1, 180, {1920, 1080}, PixelFormat::Nv12, 60);
+        Client secondPc2(module, 1, 180, {1280, 720}, PixelFormat::Yuy2, 30);
+        Client duplicate(module, 2, 64, {1280, 720}, PixelFormat::Nv12, 30);
+        const Counter* counters[] = {&camera1.frames, &camera2.frames, &secondPc1.frames, &secondPc2.frames, &duplicate.frames};
         wchar_t executable[32768];
         GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
         wchar_t command[] = L"FoniasSmokeTest --publish";
@@ -195,11 +239,11 @@ bool TestFanOut(const wchar_t* dll) {
         DWORD exitCode{};
         GetExitCodeProcess(process.hProcess, &exitCode);
         CloseHandle(process.hProcess);
-        unsigned priorBlank[4]{};
-        for (unsigned i = 0; i < 4; ++i) priorBlank[i] = counters[i]->blank;
+        unsigned priorBlank[std::size(counters)]{};
+        for (unsigned i = 0; i < std::size(counters); ++i) priorBlank[i] = counters[i]->blank;
         std::this_thread::sleep_for(250ms);
         passed = signaled == WAIT_OBJECT_0 && exitCode == 0;
-        for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned i = 0; i < std::size(counters); ++i) {
             const auto& counter = *counters[i];
             std::cout << "Client " << i + 1 << " received " << counter.live << " live frames, "
                 << counter.blank << " blank frames and " << counter.bad << " invalid frames.\n";
@@ -219,22 +263,32 @@ bool Probe(bool capture) {
         for (const auto& device : devices) std::wcout << L"Input: " << device.name << L'\n';
         success = !capture;
         if (capture && !devices.empty()) {
-            Capture input(Channel::SecondPc);
-            VideoReader reader(Channel::SecondPc);
-            Check(input.Start(devices.front().id), "Start hardware capture");
-            Frame frame;
-            const auto deadline = std::chrono::steady_clock::now() + 8s;
-            while (std::chrono::steady_clock::now() < deadline && input.Active()) {
-                std::this_thread::sleep_for(100ms);
-                if (!reader.Read(frame)) continue;
-                const auto status = input.Status();
-                std::wcout << L"Received hardware frame " << frame.size.width << L'x' << frame.size.height
-                    << L" @ " << status.fps << L" fps, " << frame.pixels.size() << L" bytes.\n";
-                success = true;
-                break;
-            }
-            if (!success) {
-                std::wcerr << L"Hardware capture status 0x" << std::hex << static_cast<unsigned long>(input.Status().error) << L'\n';
+            const Profile profiles[] = {{{1280, 720}, 30, PixelFormat::Nv12}, {{1920, 1080}, 60, PixelFormat::Nv12}};
+            success = true;
+            for (const auto profile : profiles) {
+                Capture input;
+                OutputRoute route(0), duplicateRoute(2);
+                VideoReader reader(0), duplicate(2);
+                Check(input.Start(devices.front().id, profile), "Start hardware capture");
+                route.SetSource(input.SourceKey());
+                duplicateRoute.SetSource(input.SourceKey());
+                Frame frame;
+                Frame another;
+                bool found = false;
+                const auto deadline = std::chrono::steady_clock::now() + 8s;
+                while (std::chrono::steady_clock::now() < deadline && input.Active()) {
+                    std::this_thread::sleep_for(100ms);
+                    if (!reader.Read(frame) || !duplicate.Read(another)) continue;
+                    const auto status = input.Status();
+                    std::wcout << L"Received hardware frame " << frame.size.width << L'x' << frame.size.height
+                        << L" @ " << status.fps << L" fps on two routes.\n";
+                    found = frame.size == another.size;
+                    break;
+                }
+                if (!found) {
+                    std::wcerr << L"Hardware capture status 0x" << std::hex << static_cast<unsigned long>(input.Status().error) << L'\n';
+                }
+                success &= found;
             }
         }
     }
@@ -247,7 +301,8 @@ bool Probe(bool capture) {
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 1;
     const std::wstring_view argument = argv[1];
-    if (argument == L"--publish") return Publish();
+    if (argument == L"--publish") return Publish(2);
+    if (argument == L"--publish-browser") return Publish(22);
     const HANDLE lock = CreateMutexW(nullptr, FALSE, AppMutex);
     if (!lock || GetLastError() == ERROR_ALREADY_EXISTS) {
         std::cerr << "Close Fonias before running the smoke test.\n";

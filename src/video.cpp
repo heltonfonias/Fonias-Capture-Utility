@@ -9,11 +9,12 @@ namespace {
 
 constexpr unsigned Slots = 3;
 constexpr size_t MaxImageBytes = MaxWidth * MaxHeight * 3 / 2;
-constexpr wchar_t CameraMapping[] = L"Local\\FoniasCaptureUtility.Camera.v1";
-constexpr wchar_t SecondPcMapping[] = L"Local\\FoniasCaptureUtility.SecondPc.v1";
+void RouteName(wchar_t (&name)[72], Channel channel) {
+    swprintf_s(name, L"Local\\FoniasCaptureUtility.Output.v2.%u", channel);
+}
 
-const wchar_t* MappingName(Channel channel) {
-    return channel == Channel::Camera ? CameraMapping : SecondPcMapping;
+void SourceName(wchar_t (&name)[72], uint64_t id) {
+    swprintf_s(name, L"Local\\FoniasCaptureUtility.Source.v2.%016llx", static_cast<unsigned long long>(id));
 }
 
 struct Slot {
@@ -64,9 +65,30 @@ int ImageBytes(Size size, PixelFormat format) {
     return stride * size.height;
 }
 
-VideoWriter::VideoWriter(Channel channel) {
+OutputRoute::OutputRoute(Channel channel) {
+    wchar_t name[72];
+    RouteName(name, channel);
+    mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(uint64_t), name);
+    if (mapping_) route_ = static_cast<uint64_t*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(uint64_t)));
+    status_ = route_ ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    SetSource(0);
+}
+
+OutputRoute::~OutputRoute() {
+    SetSource(0);
+    if (route_) UnmapViewOfFile(route_);
+    if (mapping_) CloseHandle(mapping_);
+}
+
+void OutputRoute::SetSource(uint64_t source) {
+    if (route_) std::atomic_ref(*route_).store(source, std::memory_order_release);
+}
+
+VideoWriter::VideoWriter(uint64_t source) {
+    wchar_t name[72];
+    SourceName(name, source);
     mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-        static_cast<DWORD>(sizeof(SharedVideo)), MappingName(channel));
+        static_cast<DWORD>(sizeof(SharedVideo)), name);
     if (mapping_) {
         video_ = static_cast<SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(SharedVideo)));
     }
@@ -103,21 +125,48 @@ void VideoWriter::Clear() {
 VideoReader::~VideoReader() { Close(); }
 
 void VideoReader::Close() {
+    CloseSource();
+    if (route_) UnmapViewOfFile(route_);
+    if (routeMapping_) CloseHandle(routeMapping_);
+    route_ = nullptr;
+    routeMapping_ = nullptr;
+}
+
+void VideoReader::CloseSource() {
     if (video_) UnmapViewOfFile(video_);
     if (mapping_) CloseHandle(mapping_);
     video_ = nullptr;
     mapping_ = nullptr;
+    source_ = 0;
 }
 
 bool VideoReader::Read(Frame& frame) {
-    if (!video_) {
-        mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, MappingName(channel_));
-        if (!mapping_) return false;
-        video_ = static_cast<const SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(SharedVideo)));
-        if (!video_) {
+    if (!route_) {
+        wchar_t name[72];
+        RouteName(name, channel_);
+        routeMapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+        if (!routeMapping_) return false;
+        route_ = static_cast<const uint64_t*>(MapViewOfFile(routeMapping_, FILE_MAP_READ, 0, 0, sizeof(uint64_t)));
+        if (!route_) {
             Close();
             return false;
         }
+    }
+
+    const uint64_t source = std::atomic_ref(*route_).load(std::memory_order_acquire);
+    if (source != source_) CloseSource();
+    if (!source) return false;
+    if (!video_) {
+        wchar_t name[72];
+        SourceName(name, source);
+        mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+        if (!mapping_) return false;
+        video_ = static_cast<const SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(SharedVideo)));
+        if (!video_) {
+            CloseSource();
+            return false;
+        }
+        source_ = source;
     }
 
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -134,7 +183,8 @@ bool VideoReader::Read(Frame& frame) {
         frame.pixels.resize(ImageBytes(size, PixelFormat::Nv12));
         std::memcpy(frame.pixels.data(), slot.pixels, frame.pixels.size());
         std::atomic_thread_fence(std::memory_order_acq_rel);
-        if (Load(slot.sequence) == sequence && Load(video_->latest) != 0) {
+        if (Load(slot.sequence) == sequence && Load(video_->latest) != 0 &&
+            std::atomic_ref(*route_).load(std::memory_order_acquire) == source) {
             frame.size = size;
             return true;
         }

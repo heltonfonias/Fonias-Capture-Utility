@@ -3,3 +3,4 @@ EXPORTS
     DllCanUnloadNow PRIVATE
     DllRegisterServer PRIVATE
     DllUnregisterServer PRIVATE
+    FoniasRegisterCameras PRIVATE
