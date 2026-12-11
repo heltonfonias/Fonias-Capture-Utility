@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.24)
+project(FoniasCaptureUtility LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+
+file(GLOB DIRECTSHOW_SOURCES CONFIGURE_DEPENDS third_party/directshow/*.cpp)
+add_library(DirectShowBase STATIC ${DIRECTSHOW_SOURCES})
+target_include_directories(DirectShowBase PUBLIC third_party/directshow)
+target_compile_definitions(DirectShowBase PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(DirectShowBase PRIVATE /permissive /Zc:strictStrings- /wd4996)
+target_link_libraries(DirectShowBase PUBLIC strmiids winmm ole32 oleaut32 uuid)
+
+add_library(FoniasVideo STATIC src/video.cpp)
+target_include_directories(FoniasVideo PUBLIC src)
+
+add_library(FoniasVirtualCamera SHARED src/filter.cpp src/filter.def)
+target_link_libraries(FoniasVirtualCamera PRIVATE FoniasVideo DirectShowBase)
+
+add_library(FoniasCapture STATIC src/capture.cpp)
+target_link_libraries(FoniasCapture PUBLIC FoniasVideo mfplat mf mfreadwrite mfuuid ole32)
+
+add_executable(FoniasCaptureUtility WIN32 src/app.cpp src/app.manifest)
+target_link_libraries(FoniasCaptureUtility PRIVATE FoniasCapture comctl32 shell32 shlwapi advapi32 gdi32)
+
+add_executable(FoniasCameraSetup WIN32 src/setup.cpp)
+target_link_libraries(FoniasCameraSetup PRIVATE shell32 ole32 advapi32)
+
+foreach(target FoniasVideo FoniasVirtualCamera FoniasCapture FoniasCaptureUtility FoniasCameraSetup)
+    target_compile_definitions(${target} PRIVATE NOMINMAX)
+    target_compile_options(${target} PRIVATE /W4 /utf-8 /permissive-)
+endforeach()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(FoniasSmokeTest tests/smoke.cpp)
+    target_compile_definitions(FoniasSmokeTest PRIVATE NOMINMAX)
+    target_link_libraries(FoniasSmokeTest PRIVATE FoniasCapture strmiids oleaut32)
+    add_test(NAME VirtualCameraFanOut COMMAND FoniasSmokeTest "$<TARGET_FILE:FoniasVirtualCamera>")
+    set_tests_properties(VirtualCameraFanOut PROPERTIES TIMEOUT 20)
+endif()
+
+install(TARGETS FoniasCaptureUtility FoniasCameraSetup FoniasVirtualCamera RUNTIME DESTINATION .)
+install(FILES README.md DESTINATION .)
+install(FILES third_party/directshow/LICENSE DESTINATION . RENAME Microsoft-DirectShow-LICENSE.txt)

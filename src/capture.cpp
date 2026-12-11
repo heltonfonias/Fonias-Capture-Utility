@@ -1,0 +1,334 @@
+#include "capture.h"
+
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <memory>
+#include <new>
+#include <system_error>
+
+using Microsoft::WRL::ComPtr;
+
+namespace fonias {
+namespace {
+
+constexpr DWORD VideoStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+
+struct TaskMemDeleter {
+    void operator()(void* value) const { CoTaskMemFree(value); }
+};
+
+std::wstring AttributeString(IMFAttributes* attributes, const GUID& key) {
+    wchar_t* raw{};
+    if (FAILED(attributes->GetAllocatedString(key, &raw, nullptr))) return {};
+    std::unique_ptr<wchar_t, TaskMemDeleter> value(raw);
+    return value.get();
+}
+
+class ReaderCallback final : public IMFSourceReaderCallback {
+public:
+    ReaderCallback() : ready(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+    ~ReaderCallback() { if (ready) CloseHandle(ready); }
+
+    STDMETHODIMP QueryInterface(REFIID id, void** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (id != IID_IUnknown && id != __uuidof(IMFSourceReaderCallback)) return E_NOINTERFACE;
+        *result = static_cast<IMFSourceReaderCallback*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        const auto count = --refs_;
+        if (!count) delete this;
+        return count;
+    }
+
+    STDMETHODIMP OnReadSample(HRESULT status, DWORD, DWORD flags, LONGLONG, IMFSample* sample) override {
+        sampleResult = status;
+        readerFlags = flags;
+        frame = sample;
+        SetEvent(ready);
+        return S_OK;
+    }
+
+    STDMETHODIMP OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
+    STDMETHODIMP OnFlush(DWORD) override { return S_OK; }
+
+    const HANDLE ready;
+    HRESULT sampleResult{};
+    DWORD readerFlags{};
+    ComPtr<IMFSample> frame;
+
+private:
+    std::atomic<ULONG> refs_{1};
+};
+
+struct SourceSession {
+    ComPtr<IMFMediaSource> source;
+    ComPtr<IMFSourceReader> reader;
+    ~SourceSession() {
+        reader.Reset();
+        if (source) source->Shutdown();
+    }
+};
+
+struct CaptureMode {
+    ComPtr<IMFMediaType> type;
+    UINT32 width, height, numerator, denominator;
+    int score;
+};
+
+HRESULT ChooseMode(IMFSourceReader* reader) {
+    std::vector<CaptureMode> modes;
+    for (DWORD index = 0;; ++index) {
+        ComPtr<IMFMediaType> type;
+        const HRESULT result = reader->GetNativeMediaType(VideoStream, index, &type);
+        if (result == MF_E_NO_MORE_TYPES) break;
+        if (FAILED(result)) return result;
+
+        UINT32 width{}, height{}, numerator{}, denominator{};
+        if (FAILED(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height)) ||
+            FAILED(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator)) ||
+            width < 2 || height < 2 || !numerator || !denominator) continue;
+
+        const auto fps = static_cast<int>(std::min(1000.0, double(numerator) / denominator + 0.5));
+        const bool fits = width <= MaxWidth && height <= MaxHeight;
+        const int resolution = static_cast<int>(std::min(width, UINT32(MaxWidth)) * std::min(height, UINT32(MaxHeight)) / 1000);
+        const int score = (fps >= 28 ? 20'000 : 0) + (fits ? 10'000 : 0) + resolution * 3 +
+            std::min(fps, 60) * 20 - (fps > 60 ? 1'500 : 0);
+        modes.push_back({std::move(type), width, height, numerator, denominator, score});
+    }
+
+    std::stable_sort(modes.begin(), modes.end(), [](const CaptureMode& left, const CaptureMode& right) {
+        return left.score > right.score;
+    });
+
+    HRESULT lastError = MF_E_INVALIDMEDIATYPE;
+    for (const auto& mode : modes) {
+        lastError = reader->SetCurrentMediaType(VideoStream, nullptr, mode.type.Get());
+        if (FAILED(lastError)) continue;
+
+        ComPtr<IMFMediaType> output;
+        lastError = MFCreateMediaType(&output);
+        if (FAILED(lastError)) return lastError;
+        const double fit = std::min({1.0, double(MaxWidth) / mode.width, double(MaxHeight) / mode.height});
+        const auto width = std::max(2u, static_cast<UINT32>(mode.width * fit) & ~1u);
+        const auto height = std::max(2u, static_cast<UINT32>(mode.height * fit) & ~1u);
+        const bool above60 = double(mode.numerator) / mode.denominator > 60.0;
+        if (FAILED(lastError = output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
+            FAILED(lastError = output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12)) ||
+            FAILED(lastError = MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width, height)) ||
+            FAILED(lastError = MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE,
+                above60 ? 60 : mode.numerator, above60 ? 1 : mode.denominator)) ||
+            FAILED(lastError = output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive))) return lastError;
+
+        lastError = reader->SetCurrentMediaType(VideoStream, nullptr, output.Get());
+        if (SUCCEEDED(lastError)) return S_OK;
+    }
+    return lastError;
+}
+
+HRESULT FrameShape(IMFSourceReader* reader, Frame& frame, unsigned& fps) {
+    ComPtr<IMFMediaType> type;
+    HRESULT result = reader->GetCurrentMediaType(VideoStream, &type);
+    if (FAILED(result)) return result;
+    UINT32 width{}, height{}, numerator{}, denominator{};
+    GUID subtype{};
+    if (FAILED(result = type->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+        FAILED(result = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height))) return result;
+    if (subtype != MFVideoFormat_NV12 || width > MaxWidth || height > MaxHeight) return MF_E_INVALIDMEDIATYPE;
+
+    frame.size = {static_cast<int>(width), static_cast<int>(height)};
+    if (!ValidSize(frame.size)) return MF_E_INVALIDMEDIATYPE;
+    fps = 0;
+    if (SUCCEEDED(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator)) && denominator) {
+        fps = static_cast<unsigned>(double(numerator) / denominator + 0.5);
+    }
+    frame.pixels.resize(ImageBytes(frame.size, PixelFormat::Nv12));
+    return S_OK;
+}
+
+HRESULT ReadPixels(IMFSample* sample, Frame& frame) {
+    ComPtr<IMFMediaBuffer> buffer;
+    HRESULT result = sample->ConvertToContiguousBuffer(&buffer);
+    if (FAILED(result)) return result;
+    ComPtr<IMF2DBuffer> surface;
+    const auto bytes = static_cast<DWORD>(frame.pixels.size());
+    if (SUCCEEDED(buffer.As(&surface))) {
+        return surface->ContiguousCopyTo(frame.pixels.data(), bytes);
+    }
+
+    BYTE* data{};
+    DWORD length{};
+    result = buffer->Lock(&data, nullptr, &length);
+    if (FAILED(result)) return result;
+    if (length >= bytes) std::memcpy(frame.pixels.data(), data, bytes);
+    buffer->Unlock();
+    return length >= bytes ? S_OK : MF_E_BUFFERTOOSMALL;
+}
+
+} // namespace
+
+HRESULT EnumerateDevices(std::vector<Device>& devices) {
+    ComPtr<IMFAttributes> attributes;
+    HRESULT result = MFCreateAttributes(&attributes, 1);
+    if (FAILED(result)) return result;
+    result = attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+    if (FAILED(result)) return result;
+    IMFActivate** list{};
+    UINT32 count{};
+    result = MFEnumDeviceSources(attributes.Get(), &list, &count);
+    if (FAILED(result)) return result;
+    std::unique_ptr<IMFActivate*, TaskMemDeleter> memory(list);
+    std::vector<ComPtr<IMFActivate>> entries(count);
+    for (UINT32 i = 0; i < count; ++i) entries[i].Attach(list[i]);
+
+    devices.clear();
+    for (const auto& device : entries) {
+        auto name = AttributeString(device.Get(), MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
+        auto id = AttributeString(device.Get(), MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);
+        if (id.empty() || name == CameraName || name == SecondPcName) continue;
+        devices.push_back({name.empty() ? L"Capture device" : std::move(name), std::move(id)});
+    }
+    return S_OK;
+}
+
+Capture::Capture(Channel channel) : channel_(channel), stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+Capture::~Capture() {
+    Stop();
+    if (worker_.joinable()) worker_.join();
+    if (stop_) CloseHandle(stop_);
+}
+
+HRESULT Capture::Start(const std::wstring& id) {
+    if (id.empty()) return E_INVALIDARG;
+    if (Active()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    if (!stop_) return E_OUTOFMEMORY;
+    if (worker_.joinable()) worker_.join();
+    if (!ResetEvent(stop_)) return HRESULT_FROM_WIN32(GetLastError());
+    stopPending_ = false;
+    error_ = S_OK;
+    state_ = CaptureState::Opening;
+    try {
+        worker_ = std::thread(&Capture::Run, this, id);
+    } catch (const std::system_error&) {
+        state_ = CaptureState::Idle;
+        return E_FAIL;
+    } catch (const std::bad_alloc&) {
+        state_ = CaptureState::Idle;
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
+}
+
+void Capture::Stop() {
+    if (!Active()) return;
+    stopPending_ = true;
+    SetEvent(stop_);
+}
+
+bool Capture::Active() const { return state_.load() != CaptureState::Idle; }
+
+CaptureStatus Capture::Status() const {
+    const auto state = state_.load();
+    return {state != CaptureState::Idle && stopPending_ ? CaptureState::Stopping : state,
+        error_, {width_, height_}, fps_};
+}
+
+void Capture::Run(std::wstring id) {
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(initialized)) {
+        error_ = initialized;
+        state_ = CaptureState::Idle;
+        return;
+    }
+    {
+        VideoWriter writer(channel_);
+        error_ = writer.Status();
+        if (SUCCEEDED(error_)) {
+            try {
+                while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
+                    state_ = CaptureState::Opening;
+                    const HRESULT result = CaptureDevice(id, writer);
+                    writer.Clear();
+                    if (result == S_OK || stopPending_) break;
+                    error_ = result;
+                    state_ = CaptureState::Waiting;
+                    if (WaitForSingleObject(stop_, 2500) != WAIT_TIMEOUT) break;
+                }
+            } catch (const std::bad_alloc&) {
+                error_ = E_OUTOFMEMORY;
+            }
+        }
+    }
+    CoUninitialize();
+    if (stopPending_) error_ = S_OK;
+    state_ = CaptureState::Idle;
+}
+
+HRESULT Capture::CaptureDevice(const std::wstring& id, VideoWriter& writer) {
+    SourceSession session;
+    ComPtr<IMFAttributes> attributes;
+    HRESULT result = MFCreateAttributes(&attributes, 2);
+    if (FAILED(result)) return result;
+    if (FAILED(result = attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) ||
+        FAILED(result = attributes->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, id.c_str())) ||
+        FAILED(result = MFCreateDeviceSource(attributes.Get(), &session.source))) return result;
+
+    ComPtr<ReaderCallback> callback;
+    callback.Attach(new (std::nothrow) ReaderCallback());
+    if (!callback || !callback->ready) return E_OUTOFMEMORY;
+    attributes.Reset();
+    if (FAILED(result = MFCreateAttributes(&attributes, 3)) ||
+        FAILED(result = attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get())) ||
+        FAILED(result = attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE)) ||
+        FAILED(result = attributes->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE)) ||
+        FAILED(result = MFCreateSourceReaderFromMediaSource(session.source.Get(), attributes.Get(), &session.reader)) ||
+        FAILED(result = session.reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE)) ||
+        FAILED(result = session.reader->SetStreamSelection(VideoStream, TRUE)) ||
+        FAILED(result = ChooseMode(session.reader.Get()))) return result;
+
+    Frame frame;
+    unsigned frameRate{};
+    if (FAILED(result = FrameShape(session.reader.Get(), frame, frameRate))) return result;
+    const HANDLE events[] = {stop_, callback->ready};
+    auto lastFrame = GetTickCount64();
+    while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
+        result = session.reader->ReadSample(VideoStream, 0, nullptr, nullptr, nullptr, nullptr);
+        if (FAILED(result)) return result;
+        const DWORD signaled = WaitForMultipleObjects(2, events, FALSE, 4000);
+        if (signaled == WAIT_OBJECT_0) return S_OK;
+        if (signaled == WAIT_TIMEOUT) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if (signaled != WAIT_OBJECT_0 + 1) return HRESULT_FROM_WIN32(GetLastError());
+        if (FAILED(callback->sampleResult)) return callback->sampleResult;
+        if (callback->readerFlags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) return E_FAIL;
+        if (callback->readerFlags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            if (FAILED(result = FrameShape(session.reader.Get(), frame, frameRate))) return result;
+        }
+        auto sample = std::move(callback->frame);
+        if (!sample) {
+            if (GetTickCount64() - lastFrame > 4000) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            continue;
+        }
+        if (FAILED(result = ReadPixels(sample.Get(), frame))) return result;
+        writer.Write(frame);
+        lastFrame = GetTickCount64();
+        width_ = frame.size.width;
+        height_ = frame.size.height;
+        fps_ = frameRate;
+        error_ = S_OK;
+        state_ = CaptureState::Live;
+    }
+    return S_OK;
+}
+
+} // namespace fonias

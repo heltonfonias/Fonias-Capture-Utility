@@ -1,0 +1,224 @@
+#include "video.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+
+namespace fonias {
+namespace {
+
+constexpr unsigned Slots = 3;
+constexpr size_t MaxImageBytes = MaxWidth * MaxHeight * 3 / 2;
+constexpr wchar_t CameraMapping[] = L"Local\\FoniasCaptureUtility.Camera.v1";
+constexpr wchar_t SecondPcMapping[] = L"Local\\FoniasCaptureUtility.SecondPc.v1";
+
+const wchar_t* MappingName(Channel channel) {
+    return channel == Channel::Camera ? CameraMapping : SecondPcMapping;
+}
+
+struct Slot {
+    uint32_t sequence;
+    Size size;
+    ULONGLONG publishedAt;
+    BYTE pixels[MaxImageBytes];
+};
+
+uint32_t Load(const uint32_t& value) {
+    return std::atomic_ref(value).load(std::memory_order_acquire);
+}
+
+void Store(uint32_t& field, uint32_t value) {
+    std::atomic_ref(field).store(value, std::memory_order_release);
+}
+
+BYTE ClampColor(int value) {
+    return static_cast<BYTE>(std::clamp(value, 0, 255));
+}
+
+DWORD Rgb(const BYTE luminance, const BYTE* chroma, bool hd) {
+    const int y = 298 * (luminance - 16) + 128;
+    const int u = chroma[0] - 128;
+    const int v = chroma[1] - 128;
+    const BYTE r = ClampColor((y + (hd ? 459 : 409) * v) >> 8);
+    const BYTE g = ClampColor((y - (hd ? 55 : 100) * u - (hd ? 136 : 208) * v) >> 8);
+    const BYTE b = ClampColor((y + (hd ? 541 : 516) * u) >> 8);
+    return (r << 16) | (g << 8) | b;
+}
+
+} // namespace
+
+struct SharedVideo {
+    uint32_t latest; // 0 means there is no live frame, otherwise this is a one-based slot index.
+    Slot slots[Slots];
+};
+
+bool ValidSize(Size size) {
+    return size.width > 0 && size.height > 0 && size.width <= MaxWidth &&
+        size.height <= MaxHeight && size.width % 2 == 0 && size.height % 2 == 0;
+}
+
+int ImageBytes(Size size, PixelFormat format) {
+    if (format == PixelFormat::Nv12) return size.width * size.height * 3 / 2;
+    if (format == PixelFormat::Yuy2) return size.width * size.height * 2;
+    const int stride = (size.width * 3 + 3) & ~3;
+    return stride * size.height;
+}
+
+VideoWriter::VideoWriter(Channel channel) {
+    mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+        static_cast<DWORD>(sizeof(SharedVideo)), MappingName(channel));
+    if (mapping_) {
+        video_ = static_cast<SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, sizeof(SharedVideo)));
+    }
+    status_ = video_ ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    Clear();
+}
+
+VideoWriter::~VideoWriter() {
+    Clear();
+    if (video_) UnmapViewOfFile(video_);
+    if (mapping_) CloseHandle(mapping_);
+}
+
+void VideoWriter::Write(const Frame& frame) {
+    if (!video_ || !ValidSize(frame.size) || frame.pixels.size() != ImageBytes(frame.size, PixelFormat::Nv12)) return;
+    const unsigned next = Load(video_->latest) % Slots;
+    auto& slot = video_->slots[next];
+
+    // Readers can use read-only views and never block the producer. An odd sequence marks an in-progress copy.
+    auto sequence = std::atomic_ref(slot.sequence);
+    const uint32_t prior = sequence.load(std::memory_order_relaxed) & ~1u;
+    sequence.exchange(prior + 1, std::memory_order_acq_rel);
+    slot.size = frame.size;
+    slot.publishedAt = GetTickCount64();
+    std::memcpy(slot.pixels, frame.pixels.data(), frame.pixels.size());
+    sequence.store(prior + 2, std::memory_order_release);
+    Store(video_->latest, next + 1);
+}
+
+void VideoWriter::Clear() {
+    if (video_) Store(video_->latest, 0);
+}
+
+VideoReader::~VideoReader() { Close(); }
+
+void VideoReader::Close() {
+    if (video_) UnmapViewOfFile(video_);
+    if (mapping_) CloseHandle(mapping_);
+    video_ = nullptr;
+    mapping_ = nullptr;
+}
+
+bool VideoReader::Read(Frame& frame) {
+    if (!video_) {
+        mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, MappingName(channel_));
+        if (!mapping_) return false;
+        video_ = static_cast<const SharedVideo*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(SharedVideo)));
+        if (!video_) {
+            Close();
+            return false;
+        }
+    }
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const unsigned index = Load(video_->latest);
+        if (!index || index > Slots) return false;
+        const auto& slot = video_->slots[index - 1];
+        const uint32_t sequence = Load(slot.sequence);
+        if (sequence & 1) continue;
+        const Size size = slot.size;
+        if (!ValidSize(size) || GetTickCount64() - slot.publishedAt > 2000) {
+            if (Load(slot.sequence) != sequence) continue;
+            return false;
+        }
+        frame.pixels.resize(ImageBytes(size, PixelFormat::Nv12));
+        std::memcpy(frame.pixels.data(), slot.pixels, frame.pixels.size());
+        std::atomic_thread_fence(std::memory_order_acq_rel);
+        if (Load(slot.sequence) == sequence && Load(video_->latest) != 0) {
+            frame.size = size;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ScaleNv12(const Frame& frame, Size size, BYTE* output) {
+    const int area = size.width * size.height;
+    if (frame.size.width == size.width && frame.size.height == size.height) {
+        std::memcpy(output, frame.pixels.data(), ImageBytes(size, PixelFormat::Nv12));
+        return;
+    }
+    std::memset(output, 16, area);
+    std::memset(output + area, 128, area / 2);
+    if (frame.pixels.empty()) return;
+
+    const auto [sourceWidth, sourceHeight] = frame.size;
+    const int width = std::max(2, std::min(size.width, size.height * sourceWidth / sourceHeight) & ~1);
+    const int height = std::max(2, std::min(size.height, size.width * sourceHeight / sourceWidth) & ~1);
+    const int left = ((size.width - width) / 2) & ~1;
+    const int top = ((size.height - height) / 2) & ~1;
+    const BYTE* input = frame.pixels.data();
+
+    for (int row = 0; row < height; ++row) {
+        const BYTE* source = input + (row * sourceHeight / height) * sourceWidth;
+        BYTE* destination = output + (top + row) * size.width + left;
+        for (int x = 0; x < width; ++x) destination[x] = source[x * sourceWidth / width];
+    }
+    input += sourceWidth * sourceHeight;
+    output += area;
+    for (int row = 0; row < height / 2; ++row) {
+        const BYTE* source = input + (row * sourceHeight / height) * sourceWidth;
+        BYTE* destination = output + (top / 2 + row) * size.width + left;
+        for (int x = 0; x < width; x += 2) {
+            const int index = (x * sourceWidth / width) & ~1;
+            destination[x] = source[index];
+            destination[x + 1] = source[index + 1];
+        }
+    }
+}
+
+void ConvertNv12(const BYTE* input, Size size, PixelFormat format, BYTE* output) {
+    const BYTE* chroma = input + size.width * size.height;
+    if (format == PixelFormat::Yuy2) {
+        for (int y = 0; y < size.height; ++y) {
+            const BYTE* uv = chroma + y / 2 * size.width;
+            for (int x = 0; x < size.width; x += 2) {
+                *output++ = *input++;
+                *output++ = uv[x];
+                *output++ = *input++;
+                *output++ = uv[x + 1];
+            }
+        }
+        return;
+    }
+
+    const int stride = (size.width * 3 + 3) & ~3;
+    for (int y = 0; y < size.height; ++y) {
+        BYTE* row = output + (size.height - 1 - y) * stride;
+        const BYTE* uv = chroma + y / 2 * size.width;
+        for (int x = 0; x < size.width; ++x) {
+            const DWORD color = Rgb(*input++, uv + (x & ~1), size.height >= 720);
+            *row++ = static_cast<BYTE>(color);
+            *row++ = static_cast<BYTE>(color >> 8);
+            *row++ = static_cast<BYTE>(color >> 16);
+        }
+        std::memset(row, 0, stride - size.width * 3);
+    }
+}
+
+void MakePreview(const Frame& frame, Size size, std::vector<DWORD>& pixels) {
+    std::vector<BYTE> preview(ImageBytes(size, PixelFormat::Nv12));
+    ScaleNv12(frame, size, preview.data());
+    pixels.resize(size.width * size.height);
+    const BYTE* input = preview.data();
+    const BYTE* chroma = input + size.width * size.height;
+    DWORD* output = pixels.data();
+    for (int y = 0; y < size.height; ++y) {
+        const BYTE* uv = chroma + y / 2 * size.width;
+        for (int x = 0; x < size.width; ++x) {
+            *output++ = Rgb(*input++, uv + (x & ~1), frame.size.height >= 720);
+        }
+    }
+}
+
+} // namespace fonias
