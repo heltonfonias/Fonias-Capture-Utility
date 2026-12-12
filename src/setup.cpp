@@ -2,7 +2,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 
-#include "cameras.h"
+#include "setup_session.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -21,6 +21,8 @@ struct SetupOptions {
     Channel channel{};
     std::wstring name;
     unsigned count{DefaultCameraCount};
+    DWORD controller{};
+    std::wstring pipe;
     Language language{ReadLanguage()};
 };
 
@@ -36,6 +38,16 @@ bool ParseOptions(SetupOptions& options) {
     const std::unique_ptr<wchar_t*, decltype(&LocalFree)> argv(CommandLineToArgvW(GetCommandLineW(), &count), &LocalFree);
     if (!argv || count < 1) return false;
     auto** args = argv.get();
+    if (count == 4 && wcscmp(args[1], L"/session") == 0) {
+        const auto pid = Number(args[2], MAXDWORD);
+        GUID id{};
+        wchar_t canonical[40]{};
+        if (!pid || !*pid || wcslen(args[3]) != 38 || FAILED(CLSIDFromString(args[3], &id)) ||
+            !StringFromGUID2(id, canonical, ARRAYSIZE(canonical)) || wcscmp(args[3], canonical)) return false;
+        options.controller = *pid;
+        options.pipe = std::wstring(SetupPipePrefix) + args[3];
+        return true;
+    }
     if (count >= 3 && wcscmp(args[count - 2], L"/lang") == 0) {
         const auto language = Number(args[count - 1], static_cast<unsigned>(Language::Count) - 1);
         if (!language) return false;
@@ -62,15 +74,6 @@ bool ParseOptions(SetupOptions& options) {
         return true;
     }
     return false;
-}
-
-std::filesystem::path InstalledDriverModule() {
-    wchar_t module[MAX_PATH]{};
-    DWORD bytes = sizeof(module);
-    const LONG status = RegGetValueW(HKEY_LOCAL_MACHINE, fonias::SettingsKey, L"DriverModule", RRF_RT_REG_SZ,
-        nullptr, module, &bytes);
-    if (status != ERROR_SUCCESS) return {};
-    return module;
 }
 
 HRESULT InvokeRegistration(const std::filesystem::path& module, unsigned count) {
@@ -128,6 +131,63 @@ HRESULT Install(const std::filesystem::path& folder, const std::filesystem::path
     return InvokeRegistration(module, count);
 }
 
+HRESULT ApplyChange(const SetupRequest& request) {
+    switch (request.change) {
+    case CameraChange::Install: case CameraChange::Add: case CameraChange::Rename: case CameraChange::Remove:
+        break;
+    default:
+        return E_INVALIDARG;
+    }
+    if (request.channel >= MaxCameraCount || request.name[MaxCameraName]) return E_INVALIDARG;
+
+    const auto module = InstalledDriverModule();
+    if (module.empty()) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    if (request.change == CameraChange::Install) return InvokeRegistration(module, DefaultCameraCount);
+    if (request.change == CameraChange::Rename) return InvokeRename(module, request.channel, request.name);
+    const HMODULE dll = LoadLibraryExW(module.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+    if (!dll) return HRESULT_FROM_WIN32(GetLastError());
+    using Change = HRESULT (STDAPICALLTYPE*)(DWORD, BOOL);
+    const auto entry = reinterpret_cast<Change>(GetProcAddress(dll, "FoniasChangeCamera"));
+    const HRESULT result = entry ? entry(request.channel, request.change == CameraChange::Add) :
+        HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    FreeLibrary(dll);
+    return result;
+}
+
+int Serve(const SetupOptions& options) {
+    const HANDLE pipe = CreateFileW(options.pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) return 1;
+    ULONG server{};
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    if (!GetNamedPipeServerProcessId(pipe, &server) || server != options.controller ||
+        !SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
+        CloseHandle(pipe);
+        return 1;
+    }
+    SetupRequest request{};
+    DWORD bytes{};
+    while (ReadFile(pipe, &request, sizeof(request), &bytes, nullptr) && bytes == sizeof(request)) {
+        const HANDLE mutex = CreateMutexW(nullptr, FALSE, SetupMutex);
+        auto result = mutex ? HRESULT_FROM_WIN32(ERROR_BUSY) : HRESULT_FROM_WIN32(GetLastError());
+        if (mutex) {
+            const auto locked = WaitForSingleObject(mutex, 0);
+            if (locked == WAIT_OBJECT_0 || locked == WAIT_ABANDONED) {
+                try {
+                    result = ApplyChange(request);
+                } catch (const std::bad_alloc&) {
+                    result = E_OUTOFMEMORY;
+                }
+                ReleaseMutex(mutex);
+            }
+            CloseHandle(mutex);
+        }
+        if (!WriteFile(pipe, &result, sizeof(result), &bytes, nullptr) || bytes != sizeof(result)) break;
+    }
+    CloseHandle(pipe);
+    return 0;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
@@ -142,6 +202,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         CheckTokenMembership(nullptr, administrators, &elevated);
         FreeSid(administrators);
     }
+    if (options.controller) return elevated ? Serve(options) : 1;
     if (!elevated) {
         wchar_t executable[32768];
         const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));

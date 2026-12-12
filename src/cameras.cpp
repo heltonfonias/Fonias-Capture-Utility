@@ -24,8 +24,20 @@ std::wstring GuidString(const GUID& id) {
     return text;
 }
 
+std::wstring CameraKey(Channel channel) {
+    return L"Camera" + std::to_wstring(channel + 1);
+}
+
+std::wstring SettingsGeneration(Channel channel) {
+    const auto key = CameraKey(channel) + L"Generation";
+    wchar_t id[40]{};
+    DWORD bytes = sizeof(id);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, SettingsKey, key.c_str(), RRF_RT_REG_SZ,
+        nullptr, id, &bytes) == ERROR_SUCCESS ? id : L"";
+}
+
 std::wstring ValueName(Channel channel, const wchar_t* key) {
-    return L"Camera" + std::to_wstring(channel + 1) + key;
+    return CameraKey(channel) + key + SettingsGeneration(channel);
 }
 
 HRESULT SetUserValue(const wchar_t* path, const std::wstring& name, DWORD type, const void* data, DWORD bytes, bool flush) {
@@ -131,7 +143,8 @@ CameraSettings ReadCameraSettings(Channel channel) {
             }
         }
     }
-    return {ReadOldProfile(channel), ReadOldInput(channel), false};
+    return SettingsGeneration(channel).empty() ?
+        CameraSettings{ReadOldProfile(channel), ReadOldInput(channel), false} : CameraSettings{};
 }
 
 Profile ReadProfile(Channel channel) {
@@ -174,19 +187,32 @@ std::wstring CameraCategoryPath(Channel channel) {
     return Classes + GuidString(VideoInputCategory) + L"\\Instance\\" + GuidString(CameraIds[channel]);
 }
 
-unsigned InstalledCameraCount() {
-    unsigned count = 0;
-    for (; count < MaxCameraCount; ++count) {
-        const auto category = CameraCategoryPath(count);
-        const auto classPath = CameraClassPath(count) + L"\\InprocServer32";
-        wchar_t module[MAX_PATH];
-        DWORD bytes = sizeof(module);
+std::bitset<MaxCameraCount> RegisteredCameraSlots() {
+    std::bitset<MaxCameraCount> slots;
+    for (Channel channel = 0; channel < MaxCameraCount; ++channel) {
+        const auto category = CameraCategoryPath(channel);
         if (RegGetValueW(HKEY_LOCAL_MACHINE, category.c_str(), L"FilterData", RRF_RT_REG_BINARY, nullptr,
-                nullptr, nullptr) != ERROR_SUCCESS ||
-            RegGetValueW(HKEY_LOCAL_MACHINE, classPath.c_str(), nullptr, RRF_RT_REG_SZ, nullptr,
-                module, &bytes) != ERROR_SUCCESS || GetFileAttributesW(module) == INVALID_FILE_ATTRIBUTES) break;
+                nullptr, nullptr) == ERROR_SUCCESS) slots.set(channel);
     }
-    return count;
+    return slots;
+}
+
+std::filesystem::path InstalledDriverModule() {
+    wchar_t module[MAX_PATH]{};
+    DWORD bytes = sizeof(module);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, SettingsKey, L"DriverModule", RRF_RT_REG_SZ,
+        nullptr, module, &bytes) != ERROR_SUCCESS) return {};
+    return module;
+}
+
+HRESULT RenewCameraSettings(Channel channel) {
+    GUID generation{};
+    const HRESULT result = CoCreateGuid(&generation);
+    if (FAILED(result)) return result;
+    const auto id = GuidString(generation);
+    const auto key = CameraKey(channel) + L"Generation";
+    return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_LOCAL_MACHINE, SettingsKey, key.c_str(), REG_SZ, id.c_str(),
+        static_cast<DWORD>((id.size() + 1) * sizeof(wchar_t))));
 }
 
 DWORD InstalledProtocol() {

@@ -14,10 +14,10 @@ Share a webcam or capture-card feed with OBS Studio, Google Meet, and other comp
 
 | Workspace | What it controls |
 | --- | --- |
-| **Overview** | Choose an input and output, start sharing, and check the preview. |
-| **Video sources** | Pick a resolution and frame rate reported by the input's Windows driver, then select NV12, YUY2, or RGB24 for the output. |
-| **Virtual cameras** | Create and rename up to 16 outputs. Several outputs can share one input, and several apps can open the same output. |
-| **Settings** | Change the interface language, hide the preview, start with Windows, or control close-to-tray behavior. |
+| **Overview** | Select a virtual camera with its named button, choose a video source, and start sharing. |
+| **Video sources** | Select a virtual camera with its named button, then choose the input, resolution, frame rate, and output format. |
+| **Virtual cameras** | Add, rename, and remove up to 16 outputs. Several outputs can share one input, and several apps can open the same output. |
+| **Settings** | Check for software updates, change the interface language, hide the preview, or manage Windows startup and tray behavior. |
 
 The interface defaults to **English**. **Português (Brasil)**, **Español**, and **简体中文** are available under **Settings → Interface language**.
 
@@ -26,9 +26,13 @@ The interface defaults to **English**. **Português (Brasil)**, **Español**, an
 1. Download and run `Fonias-Capture-Setup-win-x64.exe`. Windows asks for administrator approval to register the virtual cameras.
 2. Open **Fonias Capture Utility** from Start. In **Overview**, select an **Output** and a **Video source**, then choose **Start camera**.
 3. In OBS, add a **Video Capture Device** and select the virtual camera. In Google Meet, open **Settings → Video → Camera** and select the same name.
-4. To add or rename an output, open **Virtual cameras**. Reopen the camera picker in your other apps after Windows registers a new name.
+4. To add, rename, or remove an output, open **Virtual cameras**. Windows asks for administrator approval the first time you manage cameras in an app session. Refresh the camera picker in other apps to see the latest list.
 
 **Closing the window keeps sharing by default.** Click the tray icon to reopen the window, or right-click it and choose **Exit** to stop sharing and fully close the utility. You can change this behavior in **Settings**. The preview pauses while the window is hidden.
+
+## Software updates
+
+The app checks GitHub for updates at startup. You can also select **Settings → Check for updates**. When a new release is available, the prompt shows its changelog and offers **Update and restart**. Live feeds briefly stop during the update and saved camera settings carry over. Windows may ask for approval to update the camera driver. [Changelog](CHANGELOG.md)
 
 ## Compatibility and capture tips
 
@@ -36,7 +40,7 @@ The interface defaults to **English**. **Português (Brasil)**, **Español**, an
 - The resolution list comes from the input's Windows driver. A 4K30-capable input can expose **3840 × 2160 at 30 fps**, subject to the capture card, incoming HDMI signal, and USB connection.
 - When several outputs share one device, start the feed that needs the highest input quality first. Its mode determines the physical capture, while each virtual output can use its own profile.
 - If an input cannot open, release it in the other app, check Windows camera permissions for desktop apps, and try **Refresh inputs**.
-- Camera names and profiles persist across upgrades. Use **Exit** from the tray before upgrading or uninstalling. Then reopen the apps that use the cameras so they load the current driver.
+- Camera names and profiles persist across upgrades. For manual upgrades or uninstalling, use **Exit** from the tray first. After an upgrade, reopen the apps that use the cameras so they load the current driver.
 
 ## Build from source
 
@@ -51,6 +55,8 @@ ISCC.exe installer\FoniasCapture.iss
 ```
 
 The last command uses Inno Setup and creates `build\Fonias-Capture-Setup-win-x64.exe`. The smoke test checks simultaneous DirectShow clients with synthetic video, without system-wide camera registration. [Inno Setup downloads](https://jrsoftware.org/inno-setup/downloads)
+
+Record user-facing changes in `CHANGELOG.md` with the code that introduces them. For a release, set `VERSION`, tag the commit as `v<version>`, and copy the matching changelog entry into the GitHub release notes. The in-app updater displays those release notes and verifies the published installer asset's SHA-256 digest.
 
 ## Design and credits
 

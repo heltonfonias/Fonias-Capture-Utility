@@ -341,9 +341,9 @@ HRESULT RegisterClass(Channel channel, const wchar_t* module, const wchar_t* nam
 
 HRESULT UnregisterCamera(IFilterMapper2* mapper, Channel channel) {
     const auto category = mapper->UnregisterFilter(&VideoInputCategory, nullptr, CameraIds[channel]);
-    const auto removed = RegDeleteTreeW(HKEY_LOCAL_MACHINE, CameraClassPath(channel).c_str());
     if (FAILED(category) && category != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) &&
         category != HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) return category;
+    const auto removed = RegDeleteTreeW(HKEY_LOCAL_MACHINE, CameraClassPath(channel).c_str());
     return removed == ERROR_FILE_NOT_FOUND || removed == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(removed);
 }
 
@@ -382,14 +382,20 @@ STDAPI FoniasRegisterCameras(DWORD count) {
         wchar_t module[MAX_PATH];
         const auto length = GetModuleFileNameW(moduleInstance, module, ARRAYSIZE(module));
         if (!length || length == ARRAYSIZE(module)) result = HRESULT_FROM_WIN32(GetLastError());
-        const auto installed = InstalledCameraCount();
-        count = std::max(count, static_cast<DWORD>(installed));
-        for (Channel channel = 0; SUCCEEDED(result) && channel < count; ++channel) {
+        const auto installed = RegisteredCameraSlots();
+        auto requested = installed;
+        if (InstalledProtocol() < CameraProtocol) {
+            for (Channel channel = 0; channel < count; ++channel) requested.set(channel);
+        }
+        for (Channel channel = 0; SUCCEEDED(result) && channel < MaxCameraCount; ++channel) {
+            if (!requested[channel]) continue;
             const auto name = ReadCameraName(channel);
             result = RegisterClass(channel, module, name.c_str());
             if (SUCCEEDED(result)) result = RegisterCategory(mapper.Get(), channel, name.c_str());
             if (FAILED(result)) {
-                for (Channel added = installed; added <= channel; ++added) UnregisterCamera(mapper.Get(), added);
+                for (Channel added = 0; added <= channel; ++added) {
+                    if (requested[added] && !installed[added]) UnregisterCamera(mapper.Get(), added);
+                }
             }
         }
         if (SUCCEEDED(result)) {
@@ -408,13 +414,15 @@ STDAPI DllRegisterServer() {
 }
 
 STDAPI FoniasRenameCamera(DWORD channel, const wchar_t* text) {
-    if (!text || channel >= InstalledCameraCount() || !ValidCameraName(text)) return E_INVALIDARG;
+    const auto installed = RegisteredCameraSlots();
+    if (!text || channel >= MaxCameraCount || !installed[channel] || !ValidCameraName(text)) return E_INVALIDARG;
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return initialized;
     HRESULT result = S_OK;
     try {
-        for (Channel i = 0, count = InstalledCameraCount(); i < count; ++i) {
-            if (i != channel && CompareStringOrdinal(ReadCameraName(i).c_str(), -1, text, -1, TRUE) == CSTR_EQUAL) {
+        for (Channel i = 0; i < MaxCameraCount; ++i) {
+            if (installed[i] && i != channel &&
+                CompareStringOrdinal(ReadCameraName(i).c_str(), -1, text, -1, TRUE) == CSTR_EQUAL) {
                 result = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
                 break;
             }
@@ -441,6 +449,48 @@ STDAPI FoniasRenameCamera(DWORD channel, const wchar_t* text) {
                 }
             }
         }
+    } catch (const std::bad_alloc&) {
+        result = E_OUTOFMEMORY;
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return result;
+}
+
+STDAPI FoniasChangeCamera(DWORD channel, BOOL add) {
+    if (channel >= MaxCameraCount || InstalledProtocol() != CameraProtocol) return E_INVALIDARG;
+    const auto installed = RegisteredCameraSlots();
+    if (installed[channel] == (add != FALSE)) return HRESULT_FROM_WIN32(add ? ERROR_ALREADY_EXISTS : ERROR_NOT_FOUND);
+    if (!add && installed.count() <= 1) return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return initialized;
+    HRESULT result = S_OK;
+    try {
+        ComPtr<IFilterMapper2> mapper;
+        result = OpenMapper(mapper);
+        if (SUCCEEDED(result) && add) {
+            wchar_t module[MAX_PATH];
+            const auto length = GetModuleFileNameW(moduleInstance, module, ARRAYSIZE(module));
+            if (!length || length == ARRAYSIZE(module)) result = HRESULT_FROM_WIN32(GetLastError());
+            std::vector<std::wstring> names;
+            for (Channel i = 0; i < MaxCameraCount; ++i) {
+                if (installed[i]) names.push_back(ReadCameraName(i));
+            }
+            std::wstring name = CameraNames[channel];
+            for (unsigned suffix = 2; std::ranges::any_of(names, [&](const auto& used) {
+                return CompareStringOrdinal(used.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL;
+            }); ++suffix) {
+                name = std::wstring(CameraNames[channel]) + L" (" + std::to_wstring(suffix) + L")";
+            }
+            if (SUCCEEDED(result)) result = RenewCameraSettings(channel);
+            if (SUCCEEDED(result)) result = RegisterClass(channel, module, name.c_str());
+            if (SUCCEEDED(result)) result = RegisterCategory(mapper.Get(), channel, name.c_str());
+            if (FAILED(result)) UnregisterCamera(mapper.Get(), channel);
+        } else if (SUCCEEDED(result)) {
+            const auto previous = ReadCameraName(channel);
+            result = UnregisterCamera(mapper.Get(), channel);
+            if (FAILED(result)) RegisterCategory(mapper.Get(), channel, previous.c_str());
+        }
+        if (SUCCEEDED(result)) RegFlushKey(HKEY_LOCAL_MACHINE);
     } catch (const std::bad_alloc&) {
         result = E_OUTOFMEMORY;
     }

@@ -1,10 +1,13 @@
 #include "capture.h"
 #include "workspace_theme.h"
+#include "setup_session.h"
+#include "update.h"
 
 #include <commctrl.h>
 #include <dbt.h>
 #include <dwmapi.h>
 #include <mfapi.h>
+#include <roapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -23,9 +26,10 @@ namespace {
 constexpr wchar_t WindowClass[] = L"FoniasCaptureUtility.Window";
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT TrayIconId = 1;
-enum ControlId { CameraList = 100, AddCamera, Refresh, Setup, RunFeed, SourceChoice, ResolutionChoice, RateChoice, FormatChoice,
-    Rename, TogglePreview, ToggleStartup, CameraChoice, NavOverview, NavSources, NavCameras, NavSettings,
-    ToggleTray, TrayOpen, TrayExit, LanguageChoice };
+enum ControlId { AddCamera = 101, Refresh, Setup, RunFeed, SourceChoice, ResolutionChoice, RateChoice, FormatChoice,
+    Rename, TogglePreview, ToggleStartup, NavOverview = 113, NavSources, NavCameras, NavSettings,
+    ToggleTray, TrayOpen, TrayExit, LanguageChoice, PreviousOutputs = 122, NextOutputs,
+    CheckUpdate, OutputButton = 200, RemoveButton = 230 };
 enum Font { Title, Heading, Body, Small, Strong, ChineseBody };
 enum class Page { Overview, Sources, Cameras, Settings };
 
@@ -50,8 +54,9 @@ std::wstring Display(Msg message, Args... args) {
 }
 
 struct Feed {
-    explicit Feed(Channel channel) : route(channel), reader(channel), saved(ReadCameraSettings(channel)),
+    explicit Feed(Channel channel) : channel(channel), route(channel), reader(channel), saved(ReadCameraSettings(channel)),
         name(ReadCameraName(channel)), resumePending(saved.enabled) {}
+    Channel channel;
     OutputRoute route;
     VideoReader reader;
     CameraSettings saved;
@@ -126,22 +131,6 @@ VideoMode ClosestMode(const std::vector<VideoMode>& modes, VideoMode preferred) 
             std::abs(FramesPerSecond(mode) - FramesPerSecond(preferred))};
     };
     return *std::ranges::min_element(modes, {}, score);
-}
-
-std::wstring QuoteArgument(const std::wstring& value) {
-    std::wstring quoted = L"\"";
-    size_t slashes{};
-    for (const auto c : value) {
-        if (c == L'\\') {
-            ++slashes;
-        } else {
-            quoted.append(c == L'"' ? slashes * 2 + 1 : slashes, L'\\');
-            quoted += c;
-            slashes = 0;
-        }
-    }
-    quoted.append(slashes * 2, L'\\');
-    return quoted + L'"';
 }
 
 struct RenameRequest { std::wstring name; HFONT font; };
@@ -250,7 +239,7 @@ public:
 private:
     int S(int units) const { return MulDiv(units, dpi_, 96); }
     Feed& Selected() const { return *feeds_[selected_]; }
-    bool Ready() const { return installed_ >= DefaultCameraCount && protocol_ == CameraProtocol; }
+    bool Ready() const { return ready_; }
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
     static LRESULT CALLBACK ComboProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR context);
@@ -261,6 +250,7 @@ private:
     void MakeResources();
     void ChangeLanguage();
     void Layout();
+    void LayoutOutputs(int left, int right, int top, int bottom, int footer, bool visible);
     void ShowPage(Page page);
     bool ShowSetup() const { return !Ready() && page_ != Page::Sources; }
     bool AddTrayIcon();
@@ -281,9 +271,14 @@ private:
     void SelectFeed(Channel channel);
     void SaveChoice(int id);
     void Command(int id, int event);
-    void OpenSetup(unsigned count, bool adding);
-    void LaunchSetup(const std::wstring& parameters);
+    void LaunchSetup(SetupRequest request);
     void RenameFeed();
+    void RemoveFeed(Channel row);
+    void UpdateRegistrationControls();
+    void CheckUpdates(bool manual);
+    void PollUpdates();
+    void ShowRelease();
+    void UpdateReleaseButton();
     bool SaveFeed(Channel channel, CameraSettings settings);
     void StartFeed(Channel channel, bool restoring);
     void StopFeed();
@@ -307,11 +302,22 @@ private:
 
     HINSTANCE instance_;
     BrandAssets brand_;
-    HWND hwnd_{}, refresh_{}, list_{}, add_{}, action_{}, setup_{};
-    HWND rename_{}, previewToggle_{}, startupToggle_{}, trayToggle_{}, cameraPicker_{}, languagePicker_{};
+    HWND hwnd_{}, refresh_{}, add_{}, action_{}, setup_{};
+    HWND rename_{}, previewToggle_{}, startupToggle_{}, trayToggle_{}, languagePicker_{};
+    HWND previousOutputs_{}, nextOutputs_{};
+    HWND update_{};
+    std::array<HWND, MaxCameraCount> outputButtons_{}, removeButtons_{};
     std::array<HWND, 4> combos_{}, labels_{};
     std::array<HWND, std::size(Pages)> navigation_{};
-    HANDLE setupProcess_{};
+    SetupSession setupSession_;
+    std::future<HRESULT> setupOperation_;
+    SetupRequest pendingSetup_{};
+    std::future<std::optional<UpdateRelease>> updateCheck_;
+    std::future<std::filesystem::path> updateDownload_;
+    std::optional<UpdateRelease> updateRelease_;
+    Msg updateStatus_{Msg::Version};
+    bool manualCheck_{};
+    bool offerUpdate_{};
     UINT dpi_{96};
     UINT taskbarCreated_{};
     std::array<HFONT, 6> fonts_{};
@@ -327,9 +333,11 @@ private:
     std::vector<DWORD> preview_;
     Size previewSize_{};
     Channel selected_{};
-    Channel requestedCamera_{MaxCameraCount};
-    unsigned installed_{};
-    DWORD protocol_{};
+    std::bitset<MaxCameraCount> registered_;
+    bool ready_{};
+    unsigned outputPage_{};
+    unsigned outputsPerPage_{1};
+    int outputEnd_{};
     HRESULT enumeration_{S_OK};
     ULONGLONG lastRegistryCheck_{};
     ULONGLONG lastDeviceCheck_{};
@@ -343,7 +351,6 @@ private:
 
 App::~App() {
     for (auto font : fonts_) if (font) DeleteObject(font);
-    if (setupProcess_) CloseHandle(setupProcess_);
 }
 
 bool App::Create(int show) {
@@ -427,6 +434,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         LoadDevices();
         SetTimer(hwnd_, 1, 120, nullptr);
         if (keepInTray_) AddTrayIcon();
+        CheckUpdates(false);
         return 0;
     case WM_DPICHANGED: {
         dpi_ = HIWORD(wparam);
@@ -443,13 +451,12 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         size = {client.right - client.left, client.bottom - client.top};
         return 0;
     }
-    case WM_SIZE: if (wparam != SIZE_MINIMIZED && list_) Layout(); return 0;
+    case WM_SIZE: if (wparam != SIZE_MINIMIZED && add_) Layout(); return 0;
     case WM_DEVICECHANGE:
         if (wparam == DBT_DEVNODES_CHANGED) SetTimer(hwnd_, 2, 700, nullptr);
         return 0;
     case WM_ERASEBKGND: return 1;
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORLISTBOX: {
+    case WM_CTLCOLORSTATIC: {
         const auto dc = reinterpret_cast<HDC>(wparam);
         SetTextColor(dc, Foreground);
         SetBkColor(dc, Panel);
@@ -465,7 +472,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
     }
     case WM_MEASUREITEM: {
         auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lparam);
-        item.itemHeight = S(item.CtlID == CameraList ? 48 : 35);
+        item.itemHeight = S(35);
         return TRUE;
     }
     case WM_DRAWITEM: DrawControl(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam)); return TRUE;
@@ -512,14 +519,16 @@ void App::CreateControls() {
     for (unsigned i = 0; i < navigation_.size(); ++i) navigation_[i] = Button(Tr(Pages[i].name), NavOverview + i);
     refresh_ = Button(Tr(Msg::Refresh), Refresh);
     previewToggle_ = Button(showPreview_ ? Tr(Msg::HidePreview) : Tr(Msg::ShowPreview), TogglePreview);
-    list_ = Control(WC_LISTBOXW, Tr(Msg::Cameras), LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT |
-        LBS_NOTIFY | WS_TABSTOP | WS_VSCROLL, CameraList);
     add_ = Button(Tr(Msg::AddCamera), AddCamera);
     startupToggle_ = Button(StartWithWindows() ? Tr(Msg::On) : Tr(Msg::Off), ToggleStartup);
     trayToggle_ = Button(keepInTray_ ? Tr(Msg::On) : Tr(Msg::Off), ToggleTray);
     const DWORD comboStyle = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP;
-    cameraPicker_ = Control(WC_COMBOBOXW, L"", comboStyle, CameraChoice);
-    SetWindowSubclass(cameraPicker_, ComboProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    for (unsigned i = 0; i < outputButtons_.size(); ++i) {
+        outputButtons_[i] = Button(L"", OutputButton + i);
+        removeButtons_[i] = Button(L"", RemoveButton + i);
+    }
+    previousOutputs_ = Button(Tr(Msg::Previous), PreviousOutputs);
+    nextOutputs_ = Button(Tr(Msg::Next), NextOutputs);
     languagePicker_ = Control(WC_COMBOBOXW, L"", comboStyle, LanguageChoice);
     SetWindowSubclass(languagePicker_, ComboProc, 1, reinterpret_cast<DWORD_PTR>(this));
     const wchar_t* labels[] = {Tr(Msg::VideoSource), Tr(Msg::Resolution), Tr(Msg::FrameRate), Tr(Msg::PixelFormat)};
@@ -530,6 +539,7 @@ void App::CreateControls() {
     }
     action_ = Button(Tr(Msg::StartCamera), RunFeed);
     rename_ = Button(Tr(Msg::Rename), Rename);
+    update_ = Button(Tr(Msg::CheckUpdates), CheckUpdate);
     setup_ = Button(Tr(Msg::InstallCameras), Setup);
     MakeResources();
     for (const auto name : FormatNames) AddCombo(combos_[3], name);
@@ -553,14 +563,9 @@ void App::MakeResources() {
         SendMessageW(combos_[i], CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(37));
         SendMessageW(combos_[i], CB_SETITEMHEIGHT, 0, S(35));
     }
-    SendMessageW(cameraPicker_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
-    SendMessageW(cameraPicker_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(37));
-    SendMessageW(cameraPicker_, CB_SETITEMHEIGHT, 0, S(36));
     SendMessageW(languagePicker_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
     SendMessageW(languagePicker_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(37));
     SendMessageW(languagePicker_, CB_SETITEMHEIGHT, 0, S(36));
-    SendMessageW(list_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
-    SendMessageW(list_, LB_SETITEMHEIGHT, 0, S(60));
 }
 
 void App::ChangeLanguage() {
@@ -580,6 +585,9 @@ void App::ChangeLanguage() {
     SetCaption(previewToggle_, Tr(showPreview_ ? Msg::HidePreview : Msg::ShowPreview));
     SetCaption(add_, Tr(Msg::AddCamera));
     SetCaption(rename_, Tr(Msg::Rename));
+    SetCaption(previousOutputs_, Tr(Msg::Previous));
+    SetCaption(nextOutputs_, Tr(Msg::Next));
+    UpdateReleaseButton();
     SetCaption(startupToggle_, Tr(StartWithWindows() ? Msg::On : Msg::Off));
     SetCaption(trayToggle_, Tr(keepInTray_ ? Msg::On : Msg::Off));
     const Msg labels[] = {Msg::VideoSource, Msg::Resolution, Msg::FrameRate, Msg::PixelFormat};
@@ -611,15 +619,15 @@ void App::Layout() {
     const bool settings = page_ == Page::Settings;
     const auto visible = [](HWND control, bool show) { ShowWindow(control, show ? SW_SHOWNA : SW_HIDE); };
     visible(refresh_, sources);
-    visible(list_, cameras);
-    visible(add_, cameras);
-    visible(rename_, cameras);
+    const bool hasFeed = !feeds_.empty();
+    visible(add_, cameras || (Ready() && !hasFeed && (overview || sources)));
+    visible(rename_, cameras && hasFeed);
     visible(startupToggle_, settings);
     visible(trayToggle_, settings);
     visible(languagePicker_, settings);
+    visible(update_, settings);
     visible(previewToggle_, overview || settings);
-    visible(cameraPicker_, overview || sources);
-    visible(action_, overview || cameras);
+    visible(action_, hasFeed && (overview || cameras));
     visible(setup_, ShowSetup());
     for (unsigned i = 0; i < combos_.size(); ++i) {
         visible(combos_[i], sources || (overview && i == 0));
@@ -629,17 +637,19 @@ void App::Layout() {
     const int inset = S(21);
     const int left = primary_.left + inset, right = primary_.right - inset;
     const int outputLeft = secondary_.left + inset, outputRight = secondary_.right - inset;
+    if (cameras) LayoutOutputs(left, right, top + S(68), bottom, S(feeds_.size() == 1 ? 50 : 18), true);
+    else LayoutOutputs(outputLeft, outputRight, top + S(overview ? 149 : 92), bottom,
+        S(overview ? 137 : 146), overview || sources);
+    if (!hasFeed && !cameras) MoveWindow(add_, outputLeft, outputEnd_ + S(36), outputRight - outputLeft, S(37), TRUE);
     if (overview) {
         previewRect_ = {left, top + S(65), right, bottom - S(84)};
         MoveWindow(previewToggle_, right - S(131), top + S(18), S(131), S(31), TRUE);
         MoveWindow(labels_[0], left, bottom - S(60), S(120), S(40), TRUE);
         MoveWindow(combos_[0], left + S(122), bottom - S(64), right - left - S(122), S(235), TRUE);
-        MoveWindow(cameraPicker_, outputLeft, top + S(149), outputRight - outputLeft, S(235), TRUE);
     }
     if (sources) {
-        primary_.bottom = secondary_.bottom = std::min(bottom, top + S(365));
+        primary_.bottom = std::min(bottom, top + S(365));
         MoveWindow(refresh_, main_.right - S(165), S(47), S(165), S(37), TRUE);
-        MoveWindow(cameraPicker_, outputLeft, top + S(92), outputRight - outputLeft, S(235), TRUE);
         MoveWindow(labels_[0], left, top + S(72), right - left, S(19), TRUE);
         MoveWindow(combos_[0], left, top + S(96), right - left, S(235), TRUE);
         const int width = (right - left - S(16)) / 2;
@@ -652,29 +662,70 @@ void App::Layout() {
     }
     if (cameras) {
         MoveWindow(add_, main_.right - S(142), S(47), S(142), S(37), TRUE);
-        MoveWindow(list_, left, top + S(66), right - left, bottom - top - S(89), TRUE);
         MoveWindow(rename_, outputLeft, top + S(250), outputRight - outputLeft, S(36), TRUE);
     }
     if (overview || cameras) {
-        MoveWindow(action_, outputLeft, top + S(202), outputRight - outputLeft, S(40), TRUE);
+        MoveWindow(action_, outputLeft, overview ? outputEnd_ + S(12) : top + S(202), outputRight - outputLeft, S(40), TRUE);
         MoveWindow(setup_, outputLeft, bottom - S(57), outputRight - outputLeft, S(36), TRUE);
     }
     if (settings) {
-        primary_ = {main_.left, top, std::min<LONG>(main_.right, main_.left + S(855)), top + S(436)};
+        primary_ = {main_.left, top, std::min<LONG>(main_.right, main_.left + S(855)), top + S(505)};
         const int edge = primary_.right - inset;
         MoveWindow(previewToggle_, edge - S(175), top + S(81), S(175), S(36), TRUE);
         MoveWindow(startupToggle_, edge - S(104), top + S(152), S(104), S(36), TRUE);
         MoveWindow(trayToggle_, edge - S(104), top + S(223), S(104), S(36), TRUE);
         MoveWindow(languagePicker_, edge - S(184), top + S(292), S(184), S(222), TRUE);
         MoveWindow(setup_, edge - S(218), top + S(365), S(218), S(36), TRUE);
+        MoveWindow(update_, edge - S(204), top + S(436), S(204), S(36), TRUE);
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::LayoutOutputs(int left, int right, int top, int bottom, int footer, bool visible) {
+    const unsigned count = static_cast<unsigned>(feeds_.size());
+    const bool cameraRows = page_ == Page::Cameras;
+    const int row = S(cameraRows ? 57 : 42), pager = S(41);
+    const unsigned fit = static_cast<unsigned>(std::max(1, (bottom - top - footer) / row));
+    const bool paged = count > fit;
+    const unsigned capacity = paged ? static_cast<unsigned>(std::max(1, (bottom - top - footer - pager) / row)) : fit;
+    if (visible && outputsPerPage_ != capacity) {
+        outputsPerPage_ = capacity;
+        outputPage_ = selected_ / capacity;
+    }
+    outputPage_ = std::min(outputPage_, count ? (count - 1) / outputsPerPage_ : 0U);
+    const unsigned first = outputPage_ * outputsPerPage_;
+    const unsigned end = std::min(count, first + outputsPerPage_);
+    for (unsigned i = 0; i < outputButtons_.size(); ++i) {
+        const auto button = outputButtons_[i];
+        const bool show = visible && i >= first && i < end;
+        if (show) {
+            const int y = top + static_cast<int>(i - first) * row;
+            const int removeWidth = cameraRows ? S(130) : 0;
+            MoveWindow(button, left, y, right - left - removeWidth - (cameraRows ? S(8) : 0),
+                S(cameraRows ? 50 : 36), TRUE);
+            if (cameraRows) MoveWindow(removeButtons_[i], right - removeWidth, y + S(7), removeWidth, S(36), TRUE);
+        }
+        ShowWindow(button, show ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(removeButtons_[i], show && cameraRows ? SW_SHOWNA : SW_HIDE);
+    }
+    outputEnd_ = top + static_cast<int>(end - first) * row;
+    if (visible && paged) {
+        const int width = (right - left - S(8)) / 2;
+        MoveWindow(previousOutputs_, left, outputEnd_, width, S(32), TRUE);
+        MoveWindow(nextOutputs_, right - width, outputEnd_, width, S(32), TRUE);
+        EnableWindow(previousOutputs_, first != 0);
+        EnableWindow(nextOutputs_, end < count);
+        outputEnd_ += pager;
+    }
+    ShowWindow(previousOutputs_, visible && paged ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(nextOutputs_, visible && paged ? SW_SHOWNA : SW_HIDE);
 }
 
 void App::ShowPage(Page page) {
     if (page_ == page) return;
     if (page_ == Page::Overview) ReleasePreview();
     page_ = page;
+    outputPage_ = selected_ / outputsPerPage_;
     Layout();
     for (const auto button : navigation_) InvalidateRect(button, nullptr, FALSE);
 }
@@ -741,43 +792,70 @@ void App::BeginExit() {
 }
 
 void App::RefreshRegistration() {
-    const unsigned installed = InstalledCameraCount();
-    const DWORD protocol = InstalledProtocol();
-    while (feeds_.size() < std::max(DefaultCameraCount, installed)) {
-        const auto channel = static_cast<Channel>(feeds_.size());
-        feeds_.push_back(std::make_unique<Feed>(channel));
-        const auto& name = feeds_.back()->name;
-        SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
-        AddCombo(cameraPicker_, name);
-    }
-    if (setupProcess_ && WaitForSingleObject(setupProcess_, 0) == WAIT_OBJECT_0) {
-        CloseHandle(setupProcess_);
-        setupProcess_ = nullptr;
-        for (Channel channel = 0; channel < feeds_.size(); ++channel) {
-            auto name = ReadCameraName(channel);
-            if (name == feeds_[channel]->name) continue;
-            feeds_[channel]->name = std::move(name);
-            SendMessageW(list_, LB_DELETESTRING, channel, 0);
-            SendMessageW(list_, LB_INSERTSTRING, channel, reinterpret_cast<LPARAM>(feeds_[channel]->name.c_str()));
-            SendMessageW(cameraPicker_, CB_DELETESTRING, channel, 0);
-            SendMessageW(cameraPicker_, CB_INSERTSTRING, channel, reinterpret_cast<LPARAM>(feeds_[channel]->name.c_str()));
+    const bool completed = setupOperation_.valid();
+    if (completed && setupOperation_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    const HRESULT result = completed ? setupOperation_.get() : S_OK;
+    const auto slots = RegisteredCameraSlots();
+    const auto driver = InstalledDriverModule();
+    const bool ready = InstalledProtocol() == CameraProtocol && !driver.empty() &&
+        GetFileAttributesW(driver.c_str()) != INVALID_FILE_ATTRIBUTES;
+    Channel preferred = feeds_.empty() ? MaxCameraCount : Selected().channel;
+    if (completed && SUCCEEDED(result) && pendingSetup_.change == CameraChange::Add) preferred = pendingSetup_.channel;
+    bool changed = slots != registered_ || ready != ready_;
+    for (const auto& feed : feeds_) changed |= ReadCameraName(feed->channel) != feed->name;
+    registered_ = slots;
+    ready_ = ready;
+    if (changed) {
+        ReleasePreview();
+        auto previous = std::move(feeds_);
+        feeds_.clear();
+        for (Channel channel = 0; channel < MaxCameraCount; ++channel) {
+            if (!slots[channel]) continue;
+            const auto found = std::ranges::find_if(previous, [&](const auto& item) { return item && item->channel == channel; });
+            if (found == previous.end()) feeds_.push_back(std::make_unique<Feed>(channel));
+            else feeds_.push_back(std::move(*found));
         }
-        SendMessageW(list_, LB_SETCURSEL, selected_, 0);
-        SendMessageW(cameraPicker_, CB_SETCURSEL, selected_, 0);
-        if (requestedCamera_ < installed && protocol == CameraProtocol) SelectFeed(requestedCamera_);
-        requestedCamera_ = MaxCameraCount;
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        InvalidateRect(list_, nullptr, FALSE);
+        previous.clear();
+        for (const auto& session : sessions_) {
+            if (std::ranges::none_of(feeds_, [&](const auto& feed) { return feed->capture == session.capture; })) {
+                session.capture->Stop();
+            }
+        }
+        for (unsigned i = 0; i < feeds_.size(); ++i) {
+            auto& feed = *feeds_[i];
+            feed.name = ReadCameraName(feed.channel);
+            SetCaption(outputButtons_[i], feed.name.c_str());
+        }
+        const auto match = std::ranges::find_if(feeds_, [&](const auto& item) { return item->channel == preferred; });
+        selected_ = match != feeds_.end() ? static_cast<Channel>(match - feeds_.begin()) :
+            feeds_.empty() ? 0 : std::min(selected_, static_cast<Channel>(feeds_.size() - 1));
+        if (!feeds_.empty()) SelectFeed(selected_);
+        else {
+            LoadSourceChoice();
+            LoadModeChoices();
+            UpdateControls();
+        }
+        outputPage_ = selected_ / outputsPerPage_;
+        Layout();
     }
-    if (installed != installed_ || protocol != protocol_) InvalidateRect(hwnd_, nullptr, FALSE);
-    installed_ = installed;
-    protocol_ = protocol;
-    if (SendMessageW(list_, LB_GETCURSEL, 0, 0) == LB_ERR) SelectFeed(0);
-    ShowWindow(setup_, ShowSetup() ? SW_SHOWNA : SW_HIDE);
-    EnableWindow(setup_, !setupProcess_ && !closing_);
-    SetCaption(setup_, installed_ ? Tr(Msg::UpdateCameras) : Tr(Msg::InstallCameras));
-    EnableWindow(add_, Ready() && installed_ < MaxCameraCount && !setupProcess_ && !closing_);
-    EnableWindow(rename_, Ready() && selected_ < installed_ && !setupProcess_ && !closing_);
+    UpdateRegistrationControls();
+    if (completed && FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        const auto message = result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) && pendingSetup_.change == CameraChange::Rename
+            ? std::wstring(Tr(Msg::NameExists)) : Display(Msg::CameraChangeFailed, static_cast<unsigned long>(result));
+        MessageBoxW(hwnd_, message.c_str(), Tr(Msg::SetupTitle), MB_OK | MB_ICONWARNING);
+    }
+}
+
+void App::UpdateRegistrationControls() {
+    const bool available = !setupOperation_.valid() && !closing_;
+    EnableWindow(setup_, available);
+    SetCaption(setup_, registered_.any() ? Tr(Msg::UpdateCameras) : Tr(Msg::InstallCameras));
+    EnableWindow(add_, Ready() && !registered_.all() && available);
+    EnableWindow(rename_, Ready() && !feeds_.empty() && available);
+    for (unsigned i = 0; i < removeButtons_.size(); ++i) {
+        if (i < feeds_.size()) SetCaption(removeButtons_[i], Display(Msg::RemoveNamedCamera, feeds_[i]->name.c_str()).c_str());
+        EnableWindow(removeButtons_[i], Ready() && feeds_.size() > 1 && i < feeds_.size() && available);
+    }
 }
 
 void App::LoadDevices() {
@@ -798,9 +876,14 @@ void App::LoadDevices() {
 }
 
 void App::LoadSourceChoice() {
-    const auto& feed = Selected();
     auto input = combos_[0];
     SendMessageW(input, CB_RESETCONTENT, 0, 0);
+    if (feeds_.empty()) {
+        AddCombo(input, Tr(Msg::NoVirtualCameras));
+        SendMessageW(input, CB_SETCURSEL, 0, 0);
+        return;
+    }
+    const auto& feed = Selected();
     AddCombo(input, devices_.empty() ? Tr(Msg::NoDevices) : Tr(Msg::ChooseSource));
     int selected = 0;
     for (unsigned i = 0; i < devices_.size(); ++i) {
@@ -837,7 +920,7 @@ bool App::AwaitingInput(const Feed& feed) const {
 }
 
 void App::QueueModeScan() {
-    if (scan_.valid() || closing_) return;
+    if (scan_.valid() || closing_ || feeds_.empty()) return;
     const auto needsScan = [&](const Feed& feed) { return Connected(feed.saved.input) && !ModesFor(feed.saved.input); };
     const Feed* next = needsScan(Selected()) ? &Selected() : nullptr;
     for (const auto& feed : feeds_) {
@@ -865,24 +948,28 @@ void App::PollModes() {
     if (!scan_.valid() || scan_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
     auto scan = scan_.get();
     const auto input = scan.input;
-    for (Channel channel = 0; channel < feeds_.size(); ++channel) {
-        if (feeds_[channel]->saved.input == input && SUCCEEDED(scan.result)) SaveModes(channel, scan.modes);
+    for (const auto& feed : feeds_) {
+        if (feed->saved.input == input && SUCCEEDED(scan.result)) SaveModes(feed->channel, scan.modes);
     }
     scanned_.insert_or_assign(input, std::move(scan));
-    if (Selected().saved.input == input) {
+    if (!feeds_.empty() && Selected().saved.input == input) {
         LoadModeChoices();
         InvalidateRect(hwnd_, &main_, FALSE);
     }
 }
 
 void App::LoadModeChoices(const Size* chosen) {
-    const auto& feed = Selected();
-    auto preferred = ModeOf(feed.saved.profile);
-    if (chosen) preferred.size = *chosen;
     resolutionChoices_.clear();
     rateChoices_.clear();
     SendMessageW(combos_[1], CB_RESETCONTENT, 0, 0);
     SendMessageW(combos_[2], CB_RESETCONTENT, 0, 0);
+    if (feeds_.empty()) {
+        SendMessageW(combos_[3], CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+        return;
+    }
+    const auto& feed = Selected();
+    auto preferred = ModeOf(feed.saved.profile);
+    if (chosen) preferred.size = *chosen;
     const auto* scan = ModesFor(feed.saved.input);
     if (!scan || scan->modes.empty()) {
         const auto message = !Connected(feed.saved.input) ? Tr(Msg::ChooseDevice) :
@@ -915,22 +1002,23 @@ VideoMode App::DisplayedMode() const {
 
 void App::SelectFeed(Channel channel) {
     if (channel >= feeds_.size()) return;
-    if (channel != selected_) Selected().reader.Close();
+    if (channel != selected_) ReleasePreview();
     selected_ = channel;
     const auto& profile = Selected().saved.profile;
-    SendMessageW(list_, LB_SETCURSEL, channel, 0);
-    SendMessageW(cameraPicker_, CB_SETCURSEL, channel, 0);
+    outputPage_ = selected_ / outputsPerPage_;
     LoadSourceChoice();
     LoadModeChoices();
     SendMessageW(combos_[3], CB_SETCURSEL, std::ranges::find(Formats, profile.format) - std::begin(Formats), 0);
     preview_.clear();
     QueueModeScan();
     UpdateControls();
-    EnableWindow(rename_, Ready() && selected_ < installed_ && !setupProcess_);
+    if (page_ != Page::Settings) Layout();
+    for (const auto button : outputButtons_) InvalidateRect(button, nullptr, FALSE);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void App::SaveChoice(int id) {
+    if (feeds_.empty()) return;
     auto& feed = Selected();
     if (feed.capture) return;
     const auto item = SendMessageW(combos_[id - SourceChoice], CB_GETCURSEL, 0, 0);
@@ -941,7 +1029,7 @@ void App::SaveChoice(int id) {
         settings.input = index > 0 && static_cast<size_t>(index) <= devices_.size() ? devices_[index - 1].id : L"";
         if (SaveFeed(selected_, std::move(settings))) {
             const auto* modes = ModesFor(feed.saved.input);
-            SaveModes(selected_, modes ? modes->modes : std::vector<VideoMode>{});
+            SaveModes(feed.channel, modes ? modes->modes : std::vector<VideoMode>{});
             LoadModeChoices();
             QueueModeScan();
         } else LoadSourceChoice();
@@ -966,17 +1054,24 @@ void App::SaveChoice(int id) {
 
 void App::Command(int id, int event) {
     if (closing_) return;
-    if (id == CameraList && event == LBN_SELCHANGE) {
-        const auto selection = SendMessageW(list_, LB_GETCURSEL, 0, 0);
-        if (selection != LB_ERR) SelectFeed(static_cast<Channel>(selection));
-    }
-    if (id == CameraChoice && event == CBN_SELCHANGE) {
-        const auto selection = SendMessageW(cameraPicker_, CB_GETCURSEL, 0, 0);
-        if (selection != CB_ERR) SelectFeed(static_cast<Channel>(selection));
-    }
     if (id == LanguageChoice && event == CBN_SELCHANGE) ChangeLanguage();
     if (id >= SourceChoice && id <= FormatChoice && event == CBN_SELCHANGE) SaveChoice(id);
     if (event != BN_CLICKED) return;
+    if (id >= OutputButton && id < OutputButton + MaxCameraCount) {
+        if (page_ != Page::Settings) SelectFeed(id - OutputButton);
+        return;
+    }
+    if (id >= RemoveButton && id < RemoveButton + MaxCameraCount) {
+        if (page_ == Page::Cameras && Ready() && !setupOperation_.valid() && feeds_.size() > 1) RemoveFeed(id - RemoveButton);
+        return;
+    }
+    if (id == PreviousOutputs || id == NextOutputs) {
+        if (id == PreviousOutputs && outputPage_) --outputPage_;
+        if (id == NextOutputs && (outputPage_ + 1) * outputsPerPage_ < feeds_.size()) ++outputPage_;
+        Layout();
+        if (!feeds_.empty()) SetFocus(outputButtons_[outputPage_ * outputsPerPage_]);
+        return;
+    }
     if (id == TrayOpen) {
         ShowFromTray();
         return;
@@ -990,23 +1085,32 @@ void App::Command(int id, int event) {
         return;
     }
     if (id == Refresh) LoadDevices();
-    if (id == Setup && !Ready()) OpenSetup(std::max(DefaultCameraCount, installed_), false);
-    if (id == AddCamera && Ready() && installed_ < MaxCameraCount) OpenSetup(installed_ + 1, true);
-    if (id == Rename && Ready() && selected_ < installed_) RenameFeed();
+    if (id == CheckUpdate) CheckUpdates(true);
+    if (id == Setup && !Ready()) LaunchSetup({CameraChange::Install});
+    if (id == AddCamera && Ready()) {
+        for (Channel channel = 0; channel < MaxCameraCount; ++channel) {
+            if (registered_[channel]) continue;
+            LaunchSetup({CameraChange::Add, channel});
+            break;
+        }
+    }
+    if (Ready() && !feeds_.empty() && !setupOperation_.valid()) {
+        if (id == Rename) RenameFeed();
+    }
     if (id == TogglePreview) {
         const HRESULT saved = SavePreviewEnabled(!showPreview_);
         if (SUCCEEDED(saved)) {
             showPreview_ = !showPreview_;
             SetCaption(previewToggle_, showPreview_ ? Tr(Msg::HidePreview) : Tr(Msg::ShowPreview));
             if (!showPreview_) ReleasePreview();
-        } else Selected().error = saved;
+        } else MessageBoxW(hwnd_, Tr(Msg::SettingsSaveError), ProductName, MB_OK | MB_ICONWARNING);
         InvalidateRect(hwnd_, &main_, FALSE);
     }
     if (id == ToggleStartup) {
         const bool enable = !StartWithWindows();
         const HRESULT saved = SaveStartWithWindows(enable);
         if (SUCCEEDED(saved)) SetCaption(startupToggle_, enable ? Tr(Msg::On) : Tr(Msg::Off));
-        else Selected().error = saved;
+        else MessageBoxW(hwnd_, Tr(Msg::SettingsSaveError), ProductName, MB_OK | MB_ICONWARNING);
         InvalidateRect(hwnd_, &main_, FALSE);
     }
     if (id == ToggleTray) {
@@ -1016,10 +1120,10 @@ void App::Command(int id, int event) {
             SetCaption(trayToggle_, keepInTray_ ? Tr(Msg::On) : Tr(Msg::Off));
             if (keepInTray_) AddTrayIcon();
             else RemoveTrayIcon();
-        } else Selected().error = saved;
+        } else MessageBoxW(hwnd_, Tr(Msg::SettingsSaveError), ProductName, MB_OK | MB_ICONWARNING);
         InvalidateRect(hwnd_, &main_, FALSE);
     }
-    if (id == RunFeed) {
+    if (id == RunFeed && !feeds_.empty()) {
         if (Selected().capture) StopFeed();
         else if (AwaitingInput(Selected())) {
             auto settings = Selected().saved;
@@ -1029,51 +1133,136 @@ void App::Command(int id, int event) {
         else StartFeed(selected_, false);
         UpdateControls();
         InvalidateRect(hwnd_, nullptr, FALSE);
-        InvalidateRect(list_, nullptr, FALSE);
     }
-}
-
-void App::OpenSetup(unsigned count, bool adding) {
-    LaunchSetup(L"/count " + std::to_wstring(count));
-    if (setupProcess_) requestedCamera_ = adding ? count - 1 : MaxCameraCount;
 }
 
 void App::RenameFeed() {
+    const auto channel = Selected().channel;
     RenameRequest request{Selected().name, fonts_[Body]};
     if (DialogBoxParamW(instance_, MAKEINTRESOURCEW(102), hwnd_, RenameDialog,
-        reinterpret_cast<LPARAM>(&request)) != IDOK || request.name == Selected().name) return;
-    LaunchSetup(L"/rename " + std::to_wstring(selected_ + 1) + L" " + QuoteArgument(request.name));
+        reinterpret_cast<LPARAM>(&request)) != IDOK || feeds_.empty() || Selected().channel != channel ||
+        request.name == Selected().name) return;
+    SetupRequest change{CameraChange::Rename, channel};
+    wcscpy_s(change.name, request.name.c_str());
+    LaunchSetup(change);
 }
 
-void App::LaunchSetup(const std::wstring& parameters) {
-    if (setupProcess_) return;
-    wchar_t executable[32768];
-    const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
-    if (!length || length == ARRAYSIZE(executable)) return;
-    const auto setup = std::filesystem::path(executable).parent_path() / L"FoniasCameraSetup.exe";
-    const auto localized = parameters + L" /lang " + std::to_wstring(static_cast<unsigned>(CurrentLanguage()));
-    SHELLEXECUTEINFOW launch{};
-    launch.cbSize = sizeof(launch);
-    launch.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
-    launch.hwnd = hwnd_;
-    launch.lpVerb = L"runas";
-    launch.lpFile = setup.c_str();
-    launch.lpParameters = localized.c_str();
-    launch.nShow = SW_SHOWNORMAL;
-    if (ShellExecuteExW(&launch)) {
-        setupProcess_ = launch.hProcess;
-        EnableWindow(setup_, FALSE);
-        EnableWindow(add_, FALSE);
-        EnableWindow(rename_, FALSE);
-    } else if (GetLastError() != ERROR_CANCELLED) {
-        MessageBoxW(hwnd_, Tr(Msg::RunInstaller),
-            Tr(Msg::SetupTitle), MB_OK | MB_ICONINFORMATION);
+void App::RemoveFeed(Channel row) {
+    if (row >= feeds_.size()) return;
+    const auto channel = feeds_[row]->channel;
+    const auto confirm = Display(Msg::ConfirmRemove, feeds_[row]->name.c_str());
+    if (MessageBoxW(hwnd_, confirm.c_str(), Tr(Msg::RemoveCamera),
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES) LaunchSetup({CameraChange::Remove, channel});
+}
+
+void App::LaunchSetup(SetupRequest request) {
+    if (setupOperation_.valid()) return;
+    pendingSetup_ = request;
+    setupOperation_ = std::async(std::launch::async, [this, request] {
+        const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(initialized)) return initialized;
+        HRESULT result{};
+        try {
+            result = setupSession_.Run(hwnd_, request);
+        } catch (const std::bad_alloc&) {
+            result = E_OUTOFMEMORY;
+        }
+        CoUninitialize();
+        return result;
+    });
+    UpdateRegistrationControls();
+}
+
+void App::CheckUpdates(bool manual) {
+    if (updateCheck_.valid() || updateDownload_.valid()) return;
+    if (manual && updateRelease_) {
+        ShowRelease();
+        return;
     }
+    manualCheck_ = manual;
+    updateStatus_ = Msg::CheckingUpdates;
+    updateCheck_ = std::async(std::launch::async, [] {
+        const HRESULT initialized = RoInitialize(RO_INIT_MULTITHREADED);
+        if (FAILED(initialized)) throw initialized;
+        try {
+            auto result = CheckForUpdate();
+            RoUninitialize();
+            return result;
+        } catch (...) {
+            RoUninitialize();
+            throw;
+        }
+    });
+    UpdateReleaseButton();
+}
+
+void App::UpdateReleaseButton() {
+    EnableWindow(update_, !updateCheck_.valid() && !updateDownload_.valid() && !closing_);
+    SetCaption(update_, Tr(updateRelease_ ? Msg::ViewUpdate : Msg::CheckUpdates));
+    if (page_ == Page::Settings) InvalidateRect(hwnd_, &main_, FALSE);
+}
+
+void App::PollUpdates() {
+    if (updateCheck_.valid() && updateCheck_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            updateRelease_ = updateCheck_.get();
+            updateStatus_ = updateRelease_ ? Msg::UpdateAvailable : Msg::UpToDate;
+            offerUpdate_ = updateRelease_.has_value();
+        } catch (...) {
+            updateStatus_ = Msg::UpdateFailed;
+        }
+        UpdateReleaseButton();
+        if (manualCheck_ && !offerUpdate_ && !closing_) {
+            MessageBoxW(hwnd_, Tr(updateStatus_), Tr(Msg::SoftwareUpdates), MB_OK | MB_ICONINFORMATION);
+        }
+    }
+    if (updateDownload_.valid() && updateDownload_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        std::filesystem::path installer;
+        try {
+            installer = updateDownload_.get();
+            if (!closing_ && ApplyUpdate(installer)) {
+                BeginExit();
+                return;
+            }
+        } catch (...) {
+        }
+        if (!installer.empty()) DiscardUpdate(installer);
+        updateStatus_ = Msg::DownloadFailed;
+        UpdateReleaseButton();
+        if (!closing_) MessageBoxW(hwnd_, Tr(updateStatus_), Tr(Msg::SoftwareUpdates), MB_OK | MB_ICONWARNING);
+    }
+    if (offerUpdate_ && !closing_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
+        IsWindowEnabled(hwnd_) && !setupOperation_.valid()) ShowRelease();
+}
+
+void App::ShowRelease() {
+    offerUpdate_ = false;
+    const auto title = Display(Msg::AvailableVersion, updateRelease_->version.c_str());
+    const auto notes = updateRelease_->notes.empty() ? std::wstring(Tr(Msg::NoReleaseNotes)) : updateRelease_->notes;
+    const TASKDIALOG_BUTTON buttons[] = {{IDOK, Tr(Msg::InstallUpdate)}, {IDCANCEL, Tr(Msg::Later)}};
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = hwnd_;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_EXPANDED_BY_DEFAULT | TDF_SIZE_TO_CONTENT;
+    dialog.pszWindowTitle = Tr(Msg::SoftwareUpdates);
+    dialog.pszMainInstruction = title.c_str();
+    dialog.pszContent = Tr(Msg::UpdateRestart);
+    dialog.pszExpandedInformation = notes.c_str();
+    dialog.pszExpandedControlText = Tr(Msg::HideChanges);
+    dialog.pszCollapsedControlText = Tr(Msg::ShowChanges);
+    dialog.cButtons = ARRAYSIZE(buttons);
+    dialog.pButtons = buttons;
+    dialog.nDefaultButton = IDCANCEL;
+    int selected{};
+    if (FAILED(TaskDialogIndirect(&dialog, &selected, nullptr, nullptr)) || selected != IDOK || closing_) return;
+    updateStatus_ = Msg::DownloadingUpdate;
+    updateDownload_ = std::async(std::launch::async, [release = *updateRelease_] { return DownloadUpdate(release); });
+    UpdateReleaseButton();
 }
 
 bool App::SaveFeed(Channel channel, CameraSettings settings) {
     auto& feed = *feeds_[channel];
-    feed.error = SaveCameraSettings(channel, settings);
+    feed.error = SaveCameraSettings(feed.channel, settings);
     if (FAILED(feed.error)) return false;
     feed.saved = std::move(settings);
     return true;
@@ -1115,7 +1304,6 @@ void App::StartFeed(Channel channel, bool restoring) {
     }
     feed.route.SetSource(feed.capture->SourceKey());
     InvalidateRect(hwnd_, &main_, FALSE);
-    InvalidateRect(list_, nullptr, FALSE);
 }
 
 void App::StopFeed() {
@@ -1139,6 +1327,8 @@ CaptureStatus App::Status(const Feed& feed) const {
 }
 
 void App::Tick() {
+    PollUpdates();
+    if (!IsWindow(hwnd_)) return;
     if (GetTickCount64() - lastRegistryCheck_ >= 750) {
         lastRegistryCheck_ = GetTickCount64();
         if (!closing_) RefreshRegistration();
@@ -1150,10 +1340,12 @@ void App::Tick() {
         feed->reader.Close();
         feed->capture.reset();
         InvalidateRect(hwnd_, nullptr, FALSE);
-        InvalidateRect(list_, nullptr, FALSE);
     }
     std::erase_if(sessions_, [](const InputSession& session) { return !session.capture->Active(); });
-    if (closing_ && sessions_.empty() && (!scan_.valid() || scan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
+    if (closing_ && sessions_.empty() &&
+        !updateCheck_.valid() && !updateDownload_.valid() &&
+        (!setupOperation_.valid() || setupOperation_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) &&
+        (!scan_.valid() || scan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
         DestroyWindow(hwnd_);
         return;
     }
@@ -1168,6 +1360,7 @@ void App::Tick() {
             if (feeds_[channel]->resumePending) StartFeed(channel, true);
         }
     }
+    if (feeds_.empty()) return;
     auto& feed = Selected();
     bool redraw = false;
     bool sidebar = false;
@@ -1192,10 +1385,13 @@ void App::Tick() {
     }
     UpdateControls();
     if (redraw && !IsIconic(hwnd_)) InvalidateRect(hwnd_, &main_, FALSE);
-    if (sidebar && !IsIconic(hwnd_)) InvalidateRect(list_, nullptr, FALSE);
+    if (sidebar) {
+        for (const auto button : outputButtons_) if (IsWindowVisible(button)) InvalidateRect(button, nullptr, FALSE);
+    }
 }
 
 void App::TickPreview() {
+    if (feeds_.empty()) return;
     auto& feed = Selected();
     if (page_ != Page::Overview || !showPreview_ || closing_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) ||
         Status(feed).state != CaptureState::Live || !feed.reader.Read(frame_)) return;
@@ -1210,12 +1406,17 @@ void App::TickPreview() {
 }
 
 void App::ReleasePreview() {
-    Selected().reader.Close();
+    if (!feeds_.empty()) Selected().reader.Close();
     frame_ = {};
     std::vector<DWORD>().swap(preview_);
 }
 
 void App::UpdateControls() {
+    if (feeds_.empty()) {
+        for (auto combo : combos_) EnableWindow(combo, FALSE);
+        EnableWindow(action_, FALSE);
+        return;
+    }
     const auto& feed = Selected();
     const auto state = Status(feed).state;
     const bool active = state != CaptureState::Idle;
@@ -1276,22 +1477,29 @@ void App::DrawControl(const DRAWITEMSTRUCT& item) {
             current ? 255 : 177);
         DrawTextLine(item.hDC, {rect.left + S(49), rect.top, rect.right - S(9), rect.bottom},
             current ? Strong : Body, Tr(Pages[index].name), current ? Foreground : Muted);
-    } else if (item.CtlType == ODT_LISTBOX) {
+    } else if (item.CtlID >= OutputButton && item.CtlID < OutputButton + MaxCameraCount) {
         Fill(item.hDC, rect, Panel);
-        if (item.itemID >= feeds_.size()) return;
-        InflateRect(&rect, -S(1), -S(2));
-        Rounded(item.hDC, rect, S(9), selected ? RGB(19, 40, 57) : Panel, selected ? RGB(35, 107, 126) : Panel);
-        const auto& feed = *feeds_[item.itemID];
-        const auto badge = StatusBadge(Status(feed).state);
+        const unsigned index = item.CtlID - OutputButton;
+        if (index >= feeds_.size()) return;
+        const bool current = index == selected_;
+        const auto& feed = *feeds_[index];
+        Rounded(item.hDC, rect, S(9), current || selected ? RGB(19, 40, 57) : Field,
+            current ? Cyan : Border);
         const int center = (rect.top + rect.bottom) / 2;
-        brand_.Draw(item.hDC, BRAND_VIRTUAL_CAMERA, {rect.left + S(12), center - S(11), rect.left + S(34), center + S(11)}, 215);
-        DrawTextLine(item.hDC, {rect.left + S(46), rect.top + S(4), rect.right - S(90), center + S(3)}, Strong,
-            feed.name, Foreground);
-        const auto device = std::ranges::find(devices_, feed.saved.input, &Device::id);
-        DrawTextLine(item.hDC, {rect.left + S(46), center + S(2), rect.right - S(90), rect.bottom - S(4)}, Small,
-            device == devices_.end() ? Tr(Msg::NoInputConnected) : device->name, Muted);
-        Dot(item.hDC, rect.right - S(75), center - S(3), S(6), badge.color);
-        DrawTextLine(item.hDC, {rect.right - S(64), rect.top, rect.right - S(9), rect.bottom}, Small, badge.label, badge.color);
+        const auto badge = StatusBadge(Status(feed).state);
+        Dot(item.hDC, rect.left + S(10), center - S(3), S(6), badge.color);
+        if (page_ == Page::Cameras) {
+            DrawTextLine(item.hDC, {rect.left + S(24), rect.top + S(3), rect.right - S(10), center + S(2)},
+                Strong, feed.name, Foreground);
+            const auto device = std::ranges::find(devices_, feed.saved.input, &Device::id);
+            const auto detail = std::wstring(badge.label) + L" · " +
+                (device == devices_.end() ? Tr(Msg::NoInputConnected) : device->name.c_str());
+            DrawTextLine(item.hDC, {rect.left + S(24), center + S(2), rect.right - S(10), rect.bottom - S(3)},
+                Small, detail, Muted);
+        } else {
+            DrawTextLine(item.hDC, {rect.left + S(24), rect.top, rect.right - S(10), rect.bottom},
+                current ? Strong : Body, feed.name, Foreground);
+        }
     } else if (item.CtlType == ODT_COMBOBOX) {
         Fill(item.hDC, rect, selected ? RGB(26, 52, 72) : Field);
         if (item.itemID == UINT_MAX) return;
@@ -1311,7 +1519,9 @@ void App::DrawControl(const DRAWITEMSTRUCT& item) {
         wchar_t caption[120];
         GetWindowTextW(item.hwndItem, caption, ARRAYSIZE(caption));
         const bool toggleOn = (item.CtlID == ToggleStartup || item.CtlID == ToggleTray) && wcscmp(caption, Tr(Msg::On)) == 0;
-        const COLORREF text = !enabled ? Muted : primary ? Preview : item.CtlID == Setup || toggleOn ? Cyan : Foreground;
+        const bool removing = item.CtlID >= RemoveButton && item.CtlID < RemoveButton + MaxCameraCount;
+        const COLORREF text = !enabled ? Muted : primary ? Preview : removing ? Error :
+            item.CtlID == Setup || toggleOn ? Cyan : Foreground;
         const int icon = item.CtlID == Refresh ? BRAND_REFRESH : item.CtlID == TogglePreview ? BRAND_PREVIEW :
             item.CtlID == RunFeed ? (primary ? BRAND_PLAY : BRAND_STOP) : 0;
         auto label = rect;
@@ -1320,7 +1530,7 @@ void App::DrawControl(const DRAWITEMSTRUCT& item) {
             brand_.Draw(item.hDC, icon, {rect.left + S(10), y - S(8), rect.left + S(26), y + S(8)}, enabled ? 225 : 130);
             label.left += S(22);
         }
-        DrawTextLine(item.hDC, label, Strong, caption, text, DT_CENTER);
+        DrawTextLine(item.hDC, label, Strong, removing ? Tr(Msg::RemoveCamera) : caption, text, DT_CENTER);
     }
     if (focused && enabled) {
         InflateRect(&rect, -S(4), -S(4));
@@ -1360,7 +1570,6 @@ void App::Render(HDC dc, RECT client) {
     DrawTextLine(dc, {main_.left, S(31), headerRight, S(79)}, Title, Tr(page.name), Foreground);
     DrawTextLine(dc, {main_.left, S(84), headerRight, S(108)}, Body, Tr(page.description), Muted);
 
-    if (feeds_.empty()) return;
     switch (page_) {
     case Page::Overview: RenderOverview(dc); break;
     case Page::Sources: RenderSources(dc); break;
@@ -1374,12 +1583,12 @@ void App::RenderOverview(HDC dc) {
     Rounded(dc, secondary_, S(18), Panel, Border);
     DrawTextLine(dc, {primary_.left + S(21), primary_.top + S(14), primary_.right - S(164), primary_.top + S(52)},
         Heading, Tr(Msg::Preview), Foreground);
-    DrawPreview(dc, Status(Selected()));
+    DrawPreview(dc, feeds_.empty() ? CaptureStatus{} : Status(Selected()));
     RenderOutput(dc, true);
     const int y = main_.bottom + S(16);
     brand_.Draw(dc, BRAND_LINK, {main_.left, y + S(4), main_.left + S(16), y + S(20)}, 175);
     DrawTextLine(dc, {main_.left + S(25), y, main_.right, y + S(25)}, Small,
-        Ready() ? Tr(Msg::PickInApps) : Tr(Msg::InstallToUse),
+        Ready() ? (feeds_.empty() ? L"" : Tr(Msg::PickInApps)) : Tr(Msg::InstallToUse),
         Muted);
 }
 
@@ -1388,22 +1597,30 @@ void App::RenderSources(HDC dc) {
     Rounded(dc, secondary_, S(18), Panel, Border);
     const int left = primary_.left + S(21), right = primary_.right - S(21), top = primary_.top;
     DrawTextLine(dc, {left, top + S(16), right, top + S(54)}, Heading, Tr(Msg::CaptureSettings), Foreground);
-    const auto& feed = Selected();
-    const auto detail = feed.capture ? Tr(Msg::StopToChange) : FeedDetail(feed);
-    DrawTextLine(dc, {left, top + S(296), right, top + S(326)}, Small, detail,
-        FAILED(Status(feed).error) ? Warning : Muted);
+    if (!feeds_.empty()) {
+        const auto& feed = Selected();
+        const auto detail = feed.capture ? Tr(Msg::StopToChange) : FeedDetail(feed);
+        DrawTextLine(dc, {left, top + S(296), right, top + S(326)}, Small, detail,
+            FAILED(Status(feed).error) ? Warning : Muted);
+    }
 
     const int x = secondary_.left + S(21), edge = secondary_.right - S(21);
     DrawTextLine(dc, {x, top + S(16), edge, top + S(54)}, Heading, Tr(Msg::SelectedCamera), Foreground);
-    DrawTextLine(dc, {x, top + S(61), edge, top + S(82)}, Strong, Tr(Msg::VirtualCamera), Foreground);
-    Fill(dc, {x, top + S(152), edge, top + S(153)}, Border);
-    DrawTextLine(dc, {x, top + S(172), edge, top + S(199)}, Strong, Tr(Msg::DeviceCapabilities), Foreground);
+    DrawTextLine(dc, {x, top + S(61), edge, top + S(82)}, Strong, Tr(Msg::Output), Foreground);
+    if (feeds_.empty()) {
+        DrawTextLine(dc, {x, outputEnd_, edge, outputEnd_ + S(28)}, Body, Tr(Msg::NoVirtualCameras), Muted);
+        return;
+    }
+    const auto& feed = Selected();
+    const int base = outputEnd_ + S(15);
+    Fill(dc, {x, base, edge, base + 1}, Border);
+    DrawTextLine(dc, {x, base + S(18), edge, base + S(45)}, Strong, Tr(Msg::DeviceCapabilities), Foreground);
     const auto* scan = ModesFor(feed.saved.input);
     const auto available = FAILED(enumeration_) ? Tr(Msg::EnumerationFailed) : !Connected(feed.saved.input) ? Tr(Msg::SelectConnected) :
         !scan ? Tr(Msg::ReadingSupported) : FAILED(scan->result) ? Tr(Msg::CannotReadModes) :
         Display(Msg::SupportedModes, scan->modes.size());
-    DrawTextLine(dc, {x, top + S(203), edge, top + S(230)}, Body, available, Muted);
-    DrawTextLine(dc, {x, top + S(244), edge, top + S(270)}, Small,
+    DrawTextLine(dc, {x, base + S(49), edge, base + S(76)}, Body, available, Muted);
+    DrawTextLine(dc, {x, base + S(90), edge, base + S(116)}, Small,
         Tr(Msg::WindowsModes), Muted);
 }
 
@@ -1413,6 +1630,9 @@ void App::RenderCameras(HDC dc) {
     const int left = primary_.left + S(21), right = primary_.right - S(21), top = primary_.top;
     DrawTextLine(dc, {left, top + S(14), right, top + S(52)}, Heading, Tr(Msg::CameraOutputs), Foreground);
     Fill(dc, {left, top + S(59), right, top + S(60)}, Border);
+    if (Ready() && feeds_.size() == 1) {
+        DrawTextLine(dc, {left, outputEnd_, right, outputEnd_ + S(30)}, Small, Tr(Msg::KeepOneCamera), Muted);
+    }
     RenderOutput(dc, false);
 }
 
@@ -1420,7 +1640,7 @@ void App::RenderSettings(HDC dc) {
     Rounded(dc, primary_, S(18), Panel, Border);
     const int left = primary_.left + S(22), right = primary_.right - S(22), top = primary_.top;
     DrawTextLine(dc, {left, top + S(15), right, top + S(53)}, Heading, Tr(Msg::AppSettings), Foreground);
-    for (const int separator : {65, 136, 207, 278, 349}) Fill(dc, {left, top + S(separator), right, top + S(separator) + 1}, Border);
+    for (const int separator : {65, 136, 207, 278, 349, 420}) Fill(dc, {left, top + S(separator), right, top + S(separator) + 1}, Border);
 
     DrawTextLine(dc, {left, top + S(74), right - S(189), top + S(100)}, Strong, Tr(Msg::LivePreview), Foreground);
     DrawTextLine(dc, {left, top + S(101), right - S(189), top + S(125)}, Small,
@@ -1432,24 +1652,33 @@ void App::RenderSettings(HDC dc) {
     DrawTextLine(dc, {left, top + S(287), right - S(198), top + S(313)}, Strong, Tr(Msg::Language), Foreground);
     DrawTextLine(dc, {left, top + S(314), right - S(198), top + S(338)}, Small, Tr(Msg::LanguageHint), Muted);
     DrawTextLine(dc, {left, top + S(358), right - S(232), top + S(384)}, Strong, Tr(Msg::WindowsSetup), Foreground);
-    const auto setupStatus = Ready() ? Display(Msg::InstalledCameras, installed_) :
-        installed_ ? Tr(Msg::UpdateNeeded) : Tr(Msg::SetupNeeded);
+    const auto setupStatus = Ready() ? Display(Msg::InstalledCameras, static_cast<unsigned>(registered_.count())) :
+        registered_.any() ? Tr(Msg::UpdateNeeded) : Tr(Msg::SetupNeeded);
     DrawTextLine(dc, {left, top + S(385), right - S(232), top + S(409)}, Small, setupStatus, Ready() ? Live : Warning);
+    DrawTextLine(dc, {left, top + S(429), right - S(216), top + S(455)}, Strong, Tr(Msg::SoftwareUpdates), Foreground);
+    const auto installedVersion = Display(Msg::Version, AppVersion);
+    DrawTextLine(dc, {left, top + S(456), right - S(216), top + S(480)}, Small,
+        updateStatus_ == Msg::Version ? installedVersion : Tr(updateStatus_), Muted);
 }
 
 void App::RenderOutput(HDC dc, bool picker) {
+    const int left = secondary_.left + S(21), right = secondary_.right - S(21), top = secondary_.top;
+    DrawTextLine(dc, {left, top + S(14), right, top + S(52)}, Heading, Tr(Msg::VirtualCamera), Foreground);
+    if (feeds_.empty()) {
+        const int y = picker ? outputEnd_ : top + S(65);
+        DrawTextLine(dc, {left, y, right, y + S(28)}, Body, Tr(Msg::NoVirtualCameras), Muted);
+        return;
+    }
     const auto& feed = Selected();
     const auto status = Status(feed);
     const auto badge = StatusBadge(status.state);
-    const int left = secondary_.left + S(21), right = secondary_.right - S(21), top = secondary_.top;
-    DrawTextLine(dc, {left, top + S(14), right, top + S(52)}, Heading, Tr(Msg::VirtualCamera), Foreground);
     Rounded(dc, {left, top + S(66), right, top + S(102)}, S(9), Field, Field);
     Dot(dc, left + S(12), top + S(81), S(7), badge.color);
     DrawTextLine(dc, {left + S(28), top + S(66), right - S(9), top + S(102)}, Body, badge.label, badge.color);
     DrawTextLine(dc, {left, top + S(114), right, top + S(140)}, Strong, Tr(Msg::Output), Foreground);
     if (!picker) DrawTextLine(dc, {left, top + S(150), right, top + S(180)}, Body, feed.name, Muted);
 
-    const int details = top + S(picker ? 265 : 303);
+    const int details = picker ? outputEnd_ + S(65) : top + S(303);
     Fill(dc, {left, details, right, details + 1}, Border);
     const auto mode = DisplayedMode();
     const auto profile = SizeText(mode.size) + L"  ·  " + RateText(FramesPerSecond(mode));
@@ -1492,7 +1721,7 @@ void App::DrawPreview(HDC dc, CaptureStatus status) {
         const int x = (surface.left + surface.right) / 2, y = (surface.top + surface.bottom) / 2;
         brand_.Draw(dc, BRAND_FRAME, {x - S(138), y - S(94), x + S(138), y + S(94)}, 91);
         brand_.Draw(dc, BRAND_CAMERA, {x - S(23), y - S(33), x + S(23), y + S(13)}, 178);
-        const auto hint = Selected().saved.input.empty() ? Tr(Msg::NoVideoSource) :
+        const auto hint = feeds_.empty() ? Tr(Msg::NoVirtualCameras) : Selected().saved.input.empty() ? Tr(Msg::NoVideoSource) :
             status.state == CaptureState::Idle ? Tr(Msg::CameraInactive) : Tr(Msg::WaitingVideo);
         DrawTextLine(dc, {surface.left, y + S(24), surface.right, y + S(48)}, Body, hint, Muted, DT_CENTER);
         return;

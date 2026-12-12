@@ -4,6 +4,8 @@
 #include "localization.h"
 
 #include <array>
+#include <bitset>
+#include <filesystem>
 
 namespace fonias {
 
@@ -13,7 +15,7 @@ inline constexpr wchar_t ProductName[] = L"Fonias Capture Utility";
 inline constexpr wchar_t LegacyStartupName[] = L"Fonias Capture";
 inline constexpr size_t MaxCameraName = 60;
 inline constexpr wchar_t SetupMutex[] = L"Global\\FoniasCaptureUtility.Setup";
-inline constexpr DWORD CameraProtocol = 3;
+inline constexpr DWORD CameraProtocol = 4;
 inline constexpr GUID VideoInputCategory = {0x860bb310, 0x5d01, 0x11d0, {0xbd, 0x3b, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86}};
 
 inline constexpr auto CameraIds = [] {
@@ -75,7 +77,9 @@ std::wstring ReadCameraName(Channel channel);
 bool ValidCameraName(const std::wstring& name);
 std::wstring CameraClassPath(Channel channel);
 std::wstring CameraCategoryPath(Channel channel);
-unsigned InstalledCameraCount();
+std::bitset<MaxCameraCount> RegisteredCameraSlots();
+std::filesystem::path InstalledDriverModule();
+HRESULT RenewCameraSettings(Channel channel);
 DWORD InstalledProtocol();
 bool PreviewEnabled();
 HRESULT SavePreviewEnabled(bool enabled);

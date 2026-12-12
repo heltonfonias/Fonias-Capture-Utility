@@ -1,5 +1,7 @@
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #define VersionFile FileOpen(SourcePath + "..\VERSION")
+  #define AppVersion Trim(FileRead(VersionFile))
+  #expr FileClose(VersionFile)
 #endif
 #ifndef PackageDir
   #define PackageDir "..\build\package"
@@ -36,6 +38,7 @@ Source: "{#PackageDir}\FoniasCaptureUtility.exe"; DestDir: "{app}"; Flags: ignor
 Source: "{#PackageDir}\FoniasCameraSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; A running camera client can keep the previous DLL loaded during an upgrade.
 Source: "{#PackageDir}\FoniasVirtualCamera.dll"; DestDir: "{app}\camera\{#AppVersion}"; Flags: onlyifdoesntexist regserver 64bit
+Source: "{#PackageDir}\FoniasUpdate.exe"; DestDir: "{app}\camera\{#AppVersion}"; Flags: onlyifdoesntexist
 Source: "{#PackageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\Microsoft-DirectShow-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
