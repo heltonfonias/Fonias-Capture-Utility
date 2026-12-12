@@ -253,6 +253,17 @@ HRESULT SavePreviewEnabled(bool enabled) {
     return SetPreference(L"PreviewEnabled", REG_DWORD, &value, sizeof(value));
 }
 
+bool GameModeEnabled() {
+    DWORD enabled{}, bytes = sizeof(enabled);
+    return RegGetValueW(HKEY_CURRENT_USER, SettingsKey, L"FullscreenGameMode", RRF_RT_REG_DWORD,
+        nullptr, &enabled, &bytes) == ERROR_SUCCESS && enabled != 0;
+}
+
+HRESULT SaveGameMode(bool enabled) {
+    const DWORD value = enabled;
+    return SetPreference(L"FullscreenGameMode", REG_DWORD, &value, sizeof(value));
+}
+
 bool KeepInTray() {
     DWORD enabled{1};
     DWORD bytes = sizeof(enabled);

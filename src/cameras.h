@@ -91,6 +91,8 @@ std::filesystem::path InstalledDriverModule();
 HRESULT RenewCameraSettings(Channel channel);
 DWORD InstalledProtocol();
 bool PreviewEnabled();
+bool GameModeEnabled();
+HRESULT SaveGameMode(bool enabled);
 HRESULT SavePreviewEnabled(bool enabled);
 bool KeepInTray();
 HRESULT SaveKeepInTray(bool enabled);

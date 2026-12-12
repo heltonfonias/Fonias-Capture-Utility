@@ -1,8 +1,10 @@
 #pragma once
 
 #include "cameras.h"
+#include "preview_frames.h"
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -36,6 +38,7 @@ public:
     HRESULT Start(const std::wstring& id, Profile profile);
     uint64_t SourceKey() const { return source_; }
     HANDLE FrameReady() const { return frameReady_; }
+    void SetPreview(std::shared_ptr<PreviewFrames> frames) { preview_.store(std::move(frames)); }
     void Stop();
     bool Active() const;
     CaptureStatus Status() const;
@@ -47,6 +50,7 @@ private:
     uint64_t source_{};
     HANDLE stop_{};
     HANDLE frameReady_{};
+    std::atomic<std::shared_ptr<PreviewFrames>> preview_;
     std::thread worker_;
     std::atomic<CaptureState> state_{CaptureState::Idle};
     std::atomic<HRESULT> error_{S_OK};

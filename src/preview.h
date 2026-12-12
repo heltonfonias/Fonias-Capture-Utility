@@ -3,14 +3,15 @@
 #include "video.h"
 
 #include <d3d11.h>
-#include <dxgi1_3.h>
+#include <dxgi1_5.h>
 #include <wrl/client.h>
 
 namespace fonias {
 
 class PreviewRenderer {
 public:
-    HRESULT Present(HWND window, const Frame& frame);
+    HRESULT Present(HWND window, const Frame& frame, bool gameMode = false);
+    bool SupportsTearing() const { return flags_ != 0 && !tearingRejected_; }
     void Reset();
 
 private:
@@ -29,6 +30,8 @@ private:
     Ptr<ID3D11Texture2D> planes_[2];
     Ptr<ID3D11ShaderResourceView> views_[2];
     Size input_{}, output_{};
+    UINT flags_{};
+    bool tearingRejected_{};
 };
 
 }

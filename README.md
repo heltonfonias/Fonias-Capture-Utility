@@ -34,13 +34,21 @@ The interface defaults to **English**. **Português (Brasil)**, **Español**, an
 
 Start your camera in **Overview**. Select **Fullscreen**, double-click the preview, or press **F11**. Move the mouse to reveal the playback controls. Use **Exit fullscreen**, **Esc**, **F11**, or a double-click to return to the window.
 
-**For console gaming**, choose the output in **Video sources** and pick a resolution and frame rate that match the HDMI signal. For example, with an HD60 X, try **1920 × 1080 at 120 fps** for games running at 120 Hz or **2560 × 1440 at 60 fps** for 60 Hz games. Check the live input mode in **Overview**. A 4K30 input provides at most 30 distinct frames per second.
+**Game mode** lets Windows present a frame during a display refresh on supported systems. In fullscreen, press **G** or click **Game mode**. Press **G** again if you see horizontal tearing. Game mode starts off and remembers your choice across restarts. It only affects fullscreen playback.
 
-The preview follows incoming frames and uses Direct3D 11 for color conversion and scaling. If the GPU is busy, the preview skips older frames to stay current. Software rendering is available automatically if GPU rendering fails. The capture card, USB connection, and display still contribute to delay. For the lowest gameplay latency, use the card's HDMI passthrough to a display.
+Both windowed and fullscreen previews use the newest frame directly from capture, in parallel with virtual camera sharing. Direct3D 11 handles color conversion and scaling, with automatic software fallback. Hiding the preview releases its buffers and GPU resources while sharing continues.
 
 Select **Listen** to hear the live camera through your default Windows playback device. If the app cannot match your capture card by name, choose its **Audio input** in Overview. Use the slider or **Mute** in either view. In fullscreen, the mouse wheel and **↑ / ↓** adjust the volume, and **M** toggles mute.
 
 Monitoring follows the selected output and starts muted. The app remembers the audio input, volume, and mute setting for each camera. Choose the audio device separately in OBS or Meet.
+
+### Playing PS5 through an HD60 X
+
+1. On the PS5, open **Settings → Screen and Video → Video Output**. Enable **120 Hz Output** for compatible games. Select the game's 120 Hz mode and check **Current Video Output Signal** while playing. [PS5 video settings](https://www.playstation.com/en-us/support/hardware/ps5-4k-resolution-guide/)
+2. In Fonias, stop the camera, then select its output in **Video sources**. For a 1080p120 or 1440p120 HDMI signal, try **1920 × 1080 at 120 fps** in SDR. For a 60 Hz game, try **1920 × 1080 at 60 fps** or **2560 × 1440 at 60 fps** if the input supports it. A 4K30 capture can deliver only 30 distinct frames per second. [HD60 X input and capture combinations](https://help.elgato.com/hc/en-us/articles/5293283235469-Elgato-Game-Capture-HD60-X-Supported-Resolutions)
+3. Start the camera in **Overview** and confirm the live input mode. If several outputs share the card, start the gaming feed first. Press **F11**, then **G** to try Game mode.
+
+For the shortest path from the console to the screen, connect the card's **HDMI OUT** to your monitor and keep USB connected to the PC for OBS and Meet. This bypasses USB capture and Windows preview delay while you play. [HD60 X connections](https://help.elgato.com/hc/en-us/articles/5293216945805-Elgato-Game-Capture-HD60-X-Technical-Specifications)
 
 ## Software updates
 

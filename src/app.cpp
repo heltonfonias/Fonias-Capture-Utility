@@ -31,7 +31,7 @@ constexpr UINT TrayIconId = 1;
 enum ControlId { AddCamera = 101, Refresh, Setup, RunFeed, SourceChoice, ResolutionChoice, RateChoice, FormatChoice,
     Rename, TogglePreview, ToggleStartup, NavOverview = 113, NavSources, NavCameras, NavSettings,
     ToggleTray, TrayOpen, TrayExit, LanguageChoice, PreviousOutputs = 122, NextOutputs,
-    CheckUpdate, Fullscreen, AudioChoice, ToggleMute, Volume, PlayerBackground, AudioNotice,
+    CheckUpdate, Fullscreen, AudioChoice, ToggleMute, Volume, PlayerBackground, AudioNotice, ToggleGame,
     OutputButton = 200, RemoveButton = 230 };
 enum Font { Title, Heading, Body, Small, Strong, ChineseBody };
 enum class Page { Overview, Sources, Cameras, Settings };
@@ -57,11 +57,10 @@ std::wstring Display(Msg message, Args... args) {
 }
 
 struct Feed {
-    explicit Feed(Channel channel) : channel(channel), route(channel), reader(channel), saved(ReadCameraSettings(channel)),
+    explicit Feed(Channel channel) : channel(channel), route(channel), saved(ReadCameraSettings(channel)),
         monitor(ReadMonitorSettings(channel)), name(ReadCameraName(channel)), resumePending(saved.enabled) {}
     Channel channel;
     OutputRoute route;
-    VideoReader reader;
     CameraSettings saved;
     MonitorSettings monitor;
     std::wstring name;
@@ -257,6 +256,7 @@ private:
     void Layout();
     void ToggleFullscreen();
     void ShowPlayerControls(bool show);
+    void UpdateGameButton();
     void RevealPlayerControls();
     void LoadAudioChoice();
     void UpdateMonitor();
@@ -324,7 +324,8 @@ private:
     HWND rename_{}, previewToggle_{}, startupToggle_{}, trayToggle_{}, languagePicker_{};
     HWND previousOutputs_{}, nextOutputs_{};
     HWND update_{};
-    HWND fullscreenButton_{}, audioChoice_{}, muteButton_{}, volume_{};
+    HWND fullscreenButton_{}, audioChoice_{}, muteButton_{}, volume_{}, gameButton_{};
+    bool gameMode_{GameModeEnabled()};
     AudioMonitor monitor_;
     std::vector<Device> audioInputs_;
     std::wstring matchedAudio_;
@@ -358,7 +359,8 @@ private:
     std::future<ModeScan> scan_;
     std::vector<Size> resolutionChoices_;
     std::vector<VideoMode> rateChoices_;
-    Frame frame_;
+    std::shared_ptr<Capture> watched_;
+    std::shared_ptr<PreviewFrames> frames_;
     std::vector<DWORD> preview_;
     Size previewSize_{};
     Channel selected_{};
@@ -416,6 +418,15 @@ int App::Run() {
         // Wake for newly published frames, even at 120 Hz. Drain pending input before rendering again.
         if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             const HANDLE frame = PreviewEvent();
+            const auto source = frame ? Selected().capture : nullptr;
+            if (source != watched_) {
+                ReleasePreview();
+                if (source) {
+                    watched_ = source;
+                    frames_ = std::make_shared<PreviewFrames>();
+                    watched_->SetPreview(frames_);
+                }
+            }
             const DWORD result = MsgWaitForMultipleObjectsEx(frame ? 1 : 0, frame ? &frame : nullptr,
                 INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (result == WAIT_FAILED) return 1;
@@ -431,6 +442,10 @@ int App::Run() {
             }
             if (fullscreen_) {
                 RevealPlayerControls();
+                if (key == 'G') {
+                    if (!(message.lParam & (1LL << 30))) Command(ToggleGame, BN_CLICKED);
+                    continue;
+                }
                 if (key == 'M') {
                     if (!(message.lParam & (1LL << 30))) Mute();
                     continue;
@@ -669,6 +684,7 @@ void App::CreateControls() {
     rename_ = Button(Tr(Msg::Rename), Rename);
     update_ = Button(Tr(Msg::CheckUpdates), CheckUpdate);
     fullscreenButton_ = Button(Tr(Msg::Fullscreen), Fullscreen);
+    gameButton_ = Button(Tr(Msg::GameUnavailable), ToggleGame);
     audioChoice_ = Control(WC_COMBOBOXW, L"", comboStyle, AudioChoice);
     SetWindowSubclass(audioChoice_, ComboProc, 1, reinterpret_cast<DWORD_PTR>(this));
     muteButton_ = Button(Tr(Msg::Listen), ToggleMute);
@@ -754,14 +770,17 @@ void App::Layout() {
     GetClientRect(hwnd_, &client);
     if (fullscreen_) {
         previewRect_ = client;
-        const int width = std::min<int>(S(630), client.right - S(20));
+        const int width = std::min<int>(S(865), client.right - S(20));
         const int left = (client.right - width) / 2;
-        playerBar_ = {left, client.bottom - S(88), left + width, client.bottom - S(24)};
-        const int y = playerBar_.top + S(13);
+        playerBar_ = {left, client.bottom - S(116), left + width, client.bottom - S(24)};
+        const int y = playerBar_.top + S(12);
         const int exitWidth = std::min(width / 3, S(208));
         MoveWindow(fullscreenButton_, playerBar_.right - S(13) - exitWidth, y, exitWidth, S(38), TRUE);
         MoveWindow(muteButton_, left + S(13), y, S(102), S(38), TRUE);
-        volumeLabel_ = {playerBar_.right - exitWidth - S(76), y, playerBar_.right - exitWidth - S(19), y + S(38)};
+        const int gameWidth = std::min(width / 3, S(227));
+        const int gameLeft = playerBar_.right - S(24) - exitWidth - gameWidth;
+        MoveWindow(gameButton_, gameLeft, y, gameWidth, S(38), TRUE);
+        volumeLabel_ = {gameLeft - S(64), y, gameLeft - S(7), y + S(38)};
         MoveWindow(volume_, left + S(126), y + S(5), std::max(1, int(volumeLabel_.left) - left - S(126)), S(28), TRUE);
         LayoutVideo();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -794,6 +813,7 @@ void App::Layout() {
     visible(previewToggle_, overview || settings);
     visible(audioChoice_, overview);
     visible(fullscreenButton_, overview);
+    visible(gameButton_, false);
     visible(muteButton_, overview);
     visible(volume_, overview);
     visible(action_, hasFeed && (overview || cameras));
@@ -918,11 +938,18 @@ void App::ShowPlayerControls(bool show) {
     if (controlsVisible_ == show) return;
     controlsVisible_ = show;
     if (!show && GetForegroundWindow() == hwnd_) SetFocus(hwnd_);
-    for (const auto control : {muteButton_, volume_, fullscreenButton_}) {
+    UpdateGameButton();
+    for (const auto control : {muteButton_, volume_, gameButton_, fullscreenButton_}) {
         ShowWindow(control, show ? SW_SHOWNA : SW_HIDE);
     }
     UpdateOverlay();
     InvalidateRect(hwnd_, &playerBar_, FALSE);
+}
+
+void App::UpdateGameButton() {
+    const bool available = gpuActive_ && renderer_.SupportsTearing();
+    SetCaption(gameButton_, Tr(!available ? Msg::GameUnavailable : gameMode_ ? Msg::GameOn : Msg::GameOff));
+    EnableWindow(gameButton_, available);
 }
 
 void App::RevealPlayerControls() {
@@ -1204,7 +1231,11 @@ void App::Mute() {
 }
 
 void App::DrawPlayerControls(HDC dc) {
-    if (fullscreen_) Rounded(dc, playerBar_, S(18), Panel, Border);
+    if (fullscreen_) {
+        Rounded(dc, playerBar_, S(18), Panel, Border);
+        DrawTextLine(dc, {playerBar_.left + S(12), playerBar_.top + S(55), playerBar_.right - S(12),
+            playerBar_.bottom - S(6)}, Small, Tr(Msg::GameHint), Muted, DT_CENTER);
+    }
     const bool available = IsWindowEnabled(volume_);
     const auto value = available && !feeds_.empty() ? std::to_wstring(Selected().monitor.volume) + L"%" : L"—";
     DrawTextLine(dc, volumeLabel_, Strong, value, !available || Selected().monitor.muted ? Muted : Cyan, DT_CENTER);
@@ -1423,6 +1454,15 @@ void App::Command(int id, int event) {
     if (id == LanguageChoice && event == CBN_SELCHANGE) ChangeLanguage();
     if (id >= SourceChoice && id <= FormatChoice && event == CBN_SELCHANGE) SaveChoice(id);
     if (event != BN_CLICKED) return;
+    if (id == ToggleGame && fullscreen_) {
+        RevealPlayerControls();
+        if (!gpuActive_ || !renderer_.SupportsTearing()) return;
+        if (SUCCEEDED(SaveGameMode(!gameMode_))) {
+            gameMode_ = !gameMode_;
+            UpdateGameButton();
+        } else MessageBoxW(hwnd_, Tr(Msg::SettingsSaveError), ProductName, MB_OK | MB_ICONWARNING);
+        return;
+    }
     if (id == Fullscreen) {
         ToggleFullscreen();
         return;
@@ -1716,7 +1756,6 @@ void App::Tick() {
         if (!feed->capture || feed->capture->Active()) continue;
         feed->error = feed->capture->Status().error;
         feed->route.SetSource(0);
-        feed->reader.Close();
         feed->capture.reset();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -1770,9 +1809,11 @@ HANDLE App::PreviewEvent() const {
 }
 
 void App::TickPreview() {
-    if (!PreviewEvent() || Status(Selected()).state != CaptureState::Live || !Selected().reader.Read(frame_)) return;
+    if (!PreviewEvent() || watched_ != Selected().capture || Status(Selected()).state != CaptureState::Live) return;
+    const auto* frame = frames_->Take();
+    if (!frame) return;
     if (videoWindow_ && GetTickCount64() >= retryRendererAt_) {
-        const auto hr = renderer_.Present(videoWindow_, frame_);
+        const auto hr = renderer_.Present(videoWindow_, *frame, fullscreen_ && gameMode_);
         if (SUCCEEDED(hr)) {
             if (!gpuActive_) {
                 gpuActive_ = true;
@@ -1788,11 +1829,11 @@ void App::TickPreview() {
     }
     const int roomWidth = previewRect_.right - previewRect_.left - (fullscreen_ ? 0 : 4);
     const int roomHeight = previewRect_.bottom - previewRect_.top - (fullscreen_ ? 0 : 4);
-    const auto [width, height] = frame_.size;
+    const auto [width, height] = frame->size;
     const double fit = std::min({1.0, double(roomWidth) / width, double(roomHeight) / height});
     if (fit <= 0.0) return;
     previewSize_ = {std::max(1, int(width * fit)), std::max(1, int(height * fit))};
-    MakePreview(frame_, previewSize_, preview_);
+    MakePreview(*frame, previewSize_, preview_);
     InvalidateRect(hwnd_, &previewRect_, FALSE);
 }
 
@@ -1802,12 +1843,14 @@ void App::ReleasePreview() {
         renderer_.Reset();
         gpuActive_ = false;
     }
-    if (!feeds_.empty()) Selected().reader.Close();
-    frame_ = {};
+    if (watched_) watched_->SetPreview(nullptr);
+    watched_.reset();
+    frames_.reset();
     std::vector<DWORD>().swap(preview_);
 }
 
 void App::UpdateControls() {
+    if (fullscreen_ && controlsVisible_) UpdateGameButton();
     EnableWindow(fullscreenButton_, fullscreen_ || (!closing_ && !feeds_.empty()));
     if (feeds_.empty()) {
         for (auto combo : combos_) EnableWindow(combo, FALSE);
@@ -1928,7 +1971,8 @@ void App::DrawControl(const DRAWITEMSTRUCT& item) {
         }
         wchar_t caption[120];
         GetWindowTextW(item.hwndItem, caption, ARRAYSIZE(caption));
-        const bool toggleOn = (item.CtlID == ToggleStartup || item.CtlID == ToggleTray) && wcscmp(caption, Tr(Msg::On)) == 0;
+        const bool toggleOn = (item.CtlID == ToggleGame && gameMode_) ||
+            ((item.CtlID == ToggleStartup || item.CtlID == ToggleTray) && wcscmp(caption, Tr(Msg::On)) == 0);
         const bool removing = item.CtlID >= RemoveButton && item.CtlID < RemoveButton + MaxCameraCount;
         const COLORREF text = !enabled ? Muted : primary ? Preview : removing ? Error :
             item.CtlID == Setup || toggleOn ? Cyan : Foreground;

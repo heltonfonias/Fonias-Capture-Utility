@@ -181,7 +181,7 @@ HRESULT ChooseMode(IMFSourceReader* reader, Profile profile) {
     return lastError;
 }
 
-HRESULT FrameShape(IMFSourceReader* reader, Frame& frame, double& fps) {
+HRESULT FrameShape(IMFSourceReader* reader, Size& size, double& fps) {
     ComPtr<IMFMediaType> type;
     HRESULT result = reader->GetCurrentMediaType(VideoStream, &type);
     if (FAILED(result)) return result;
@@ -191,13 +191,12 @@ HRESULT FrameShape(IMFSourceReader* reader, Frame& frame, double& fps) {
         FAILED(result = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height))) return result;
     if (subtype != MFVideoFormat_NV12 || width > MaxDimension || height > MaxDimension) return MF_E_INVALIDMEDIATYPE;
 
-    frame.size = {static_cast<int>(width), static_cast<int>(height)};
-    if (!ValidSize(frame.size)) return MF_E_INVALIDMEDIATYPE;
+    size = {static_cast<int>(width), static_cast<int>(height)};
+    if (!ValidSize(size)) return MF_E_INVALIDMEDIATYPE;
     fps = 0;
     if (SUCCEEDED(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator)) && denominator) {
         fps = double(numerator) / denominator;
     }
-    frame.pixels.resize(ImageBytes(frame.size, PixelFormat::Nv12));
     return S_OK;
 }
 
@@ -364,14 +363,15 @@ HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWri
         FAILED(result = session.reader->SetStreamSelection(VideoStream, TRUE)) ||
         FAILED(result = ChooseMode(session.reader.Get(), profile))) return result;
 
-    Frame frame;
+    Size size{};
+    Frame unmonitored;
     double frameRate{};
-    if (FAILED(result = FrameShape(session.reader.Get(), frame, frameRate))) return result;
+    if (FAILED(result = FrameShape(session.reader.Get(), size, frameRate))) return result;
     const HANDLE events[] = {stop_, callback->ready};
     auto lastFrame = GetTickCount64();
+    result = session.reader->ReadSample(VideoStream, 0, nullptr, nullptr, nullptr, nullptr);
+    if (FAILED(result)) return result;
     while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
-        result = session.reader->ReadSample(VideoStream, 0, nullptr, nullptr, nullptr, nullptr);
-        if (FAILED(result)) return result;
         const DWORD signaled = WaitForMultipleObjects(2, events, FALSE, 4000);
         if (signaled == WAIT_OBJECT_0) return S_OK;
         if (signaled == WAIT_TIMEOUT) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
@@ -379,23 +379,36 @@ HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWri
         if (FAILED(callback->sampleResult)) return callback->sampleResult;
         if (callback->readerFlags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) return E_FAIL;
         if (callback->readerFlags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-            if (FAILED(result = FrameShape(session.reader.Get(), frame, frameRate))) return result;
+            if (FAILED(result = FrameShape(session.reader.Get(), size, frameRate))) return result;
         }
         auto sample = std::move(callback->frame);
+        // Arm just one new read after consuming all callback fields, before copying this sample.
+        result = session.reader->ReadSample(VideoStream, 0, nullptr, nullptr, nullptr, nullptr);
+        if (FAILED(result)) return result;
         if (!sample) {
             if (GetTickCount64() - lastFrame > 4000) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
             continue;
         }
+        const auto preview = preview_.load();
+        Frame& frame = preview ? preview->Begin(size) : unmonitored;
+        if (!preview && frame.size != size) {
+            frame.size = size;
+            frame.pixels.resize(ImageBytes(size, PixelFormat::Nv12));
+        }
         if (FAILED(result = ReadPixels(sample.Get(), frame))) return result;
-        if (FAILED(result = writer.Write(frame))) return result;
+        sample.Reset();
         lastFrame = GetTickCount64();
         width_ = frame.size.width;
         height_ = frame.size.height;
         fps_ = frameRate;
         error_ = S_OK;
         state_ = CaptureState::Live;
-        // Coalesce arrivals while the preview is busy. The reader always opens the latest complete frame.
-        SetEvent(frameReady_);
+        // Preview and virtual-camera clients can now read this frame in parallel.
+        if (preview) {
+            preview->Publish();
+            SetEvent(frameReady_);
+        }
+        if (FAILED(result = writer.Write(frame))) return result;
     }
     return S_OK;
 }

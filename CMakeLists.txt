@@ -59,6 +59,11 @@ endforeach()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(FoniasPreviewTest tests/preview_frames.cpp)
+    target_link_libraries(FoniasPreviewTest PRIVATE FoniasVideo)
+    add_test(NAME PreviewFrameHandoff COMMAND FoniasPreviewTest)
+    set_tests_properties(PreviewFrameHandoff PROPERTIES TIMEOUT 10)
+
     add_executable(FoniasSmokeTest tests/smoke.cpp)
     target_compile_definitions(FoniasSmokeTest PRIVATE NOMINMAX)
     target_link_libraries(FoniasSmokeTest PRIVATE FoniasCapture strmiids oleaut32)

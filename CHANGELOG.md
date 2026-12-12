@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+### Faster preview for console gaming
+
+- The preview now reads the newest capture frame directly while the app shares it with virtual cameras. It no longer waits for a round trip through shared memory.
+- Fonias requests the next frame from Windows before processing the current one. If the preview falls behind, it skips older frames.
+- In fullscreen, press **G** or click **Game mode** to let supported displays show frames sooner. This can cause horizontal tearing. Game mode starts off, remembers your choice, and only affects fullscreen preview.
+- The capture resolution, frame rate, and virtual camera settings stay unchanged. The preview improvements work with Game mode on or off.
+
 ## 0.8.0
 
 ### Smoother fullscreen and windowed previews

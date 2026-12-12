@@ -27,7 +27,18 @@ HRESULT PreviewRenderer::Initialize(HWND window) {
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    if (FAILED(hr = factory->CreateSwapChainForHwnd(device_.Get(), window, &desc, nullptr, nullptr, &chain_))) return hr;
+    Ptr<IDXGIFactory5> modern;
+    BOOL supported{};
+    if (SUCCEEDED(factory.As(&modern)) &&
+        SUCCEEDED(modern->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &supported, sizeof(supported))) &&
+        supported) desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    hr = factory->CreateSwapChainForHwnd(device_.Get(), window, &desc, nullptr, nullptr, &chain_);
+    if (FAILED(hr) && desc.Flags) {
+        desc.Flags = 0;
+        hr = factory->CreateSwapChainForHwnd(device_.Get(), window, &desc, nullptr, nullptr, &chain_);
+    }
+    if (FAILED(hr)) return hr;
+    flags_ = desc.Flags;
     factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
     D3D11_SAMPLER_DESC sampling{};
     sampling.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -48,7 +59,7 @@ HRESULT PreviewRenderer::Resize(Size size) {
     if (target_) {
         context_->OMSetRenderTargets(0, nullptr, nullptr);
         target_.Reset();
-        hr = chain_->ResizeBuffers(0, size.width, size.height, DXGI_FORMAT_UNKNOWN, 0);
+        hr = chain_->ResizeBuffers(0, size.width, size.height, DXGI_FORMAT_UNKNOWN, flags_);
         if (FAILED(hr)) return hr;
     }
     Ptr<ID3D11Texture2D> buffer;
@@ -75,7 +86,7 @@ HRESULT PreviewRenderer::PrepareInput(Size size) {
     return S_OK;
 }
 
-HRESULT PreviewRenderer::Present(HWND window, const Frame& frame) {
+HRESULT PreviewRenderer::Present(HWND window, const Frame& frame, bool gameMode) {
     RECT bounds{};
     if (!GetClientRect(window, &bounds) || !bounds.right || !bounds.bottom) return S_FALSE;
     const Size size{bounds.right, bounds.bottom};
@@ -99,7 +110,13 @@ HRESULT PreviewRenderer::Present(HWND window, const Frame& frame) {
     context_->PSSetShaderResources(0, 2, views);
     context_->Draw(3, 0);
     // Never let an old preview frame hold up capture or input handling.
-    hr = chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    // Borderless fullscreen stays windowed in DXGI. Allow a mid-refresh flip only by opt-in.
+    const bool fast = gameMode && SupportsTearing();
+    hr = chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT | (fast ? DXGI_PRESENT_ALLOW_TEARING : 0));
+    if (fast && hr == DXGI_ERROR_INVALID_CALL) {
+        tearingRejected_ = true;
+        hr = chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    }
     return hr == DXGI_ERROR_WAS_STILL_DRAWING ? S_FALSE : hr;
 }
 
