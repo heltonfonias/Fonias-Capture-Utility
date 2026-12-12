@@ -35,6 +35,7 @@ public:
 
     HRESULT Start(const std::wstring& id, Profile profile);
     uint64_t SourceKey() const { return source_; }
+    HANDLE FrameReady() const { return frameReady_; }
     void Stop();
     bool Active() const;
     CaptureStatus Status() const;
@@ -45,6 +46,7 @@ private:
 
     uint64_t source_{};
     HANDLE stop_{};
+    HANDLE frameReady_{};
     std::thread worker_;
     std::atomic<CaptureState> state_{CaptureState::Idle};
     std::atomic<HRESULT> error_{S_OK};

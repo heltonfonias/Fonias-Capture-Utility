@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+### Smoother fullscreen and windowed previews
+
+- Removed the 30 fps preview limit. Each new capture frame wakes the preview, including at 60 and 120 fps on supported inputs.
+- Direct3D 11 now handles color conversion and scaling on the GPU. The preview skips stale frames when it falls behind and switches to software rendering if GPU rendering fails.
+- Requested low-latency capture from Windows and kept the capture card's native progressive NV12 format when available.
+- Your saved camera modes stay the same. For fast gameplay, choose the highest frame rate your source and capture card support together in **Video sources**.
+
 ## 0.7.0
 
 ### Fullscreen preview

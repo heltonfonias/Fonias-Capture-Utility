@@ -26,6 +26,23 @@ add_library(FoniasCapture STATIC src/capture.cpp src/audio.cpp)
 target_link_libraries(FoniasCapture PUBLIC FoniasVideo mfplat mf mfreadwrite mfuuid ole32 uuid)
 
 add_executable(FoniasCaptureUtility WIN32 src/app.cpp src/setup_session.cpp src/update.cpp src/workspace_theme.cpp src/app.manifest src/branding.rc src/workspace.rc)
+find_program(FXC_EXECUTABLE fxc HINTS
+    "$ENV{WindowsSdkDir}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
+    "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
+    REQUIRED)
+function(compile_preview_shader entry profile)
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${entry}.h")
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${FXC_EXECUTABLE}" /nologo /O3 /E "${entry}" /T "${profile}" /Fh "${header}" /Vn "${entry}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/preview.hlsl"
+        DEPENDS src/preview.hlsl VERBATIM)
+    target_sources(FoniasCaptureUtility PRIVATE "${header}")
+endfunction()
+compile_preview_shader(PreviewVertex vs_4_0)
+compile_preview_shader(PreviewPixel ps_4_0)
+target_sources(FoniasCaptureUtility PRIVATE src/preview.cpp)
+target_include_directories(FoniasCaptureUtility PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(FoniasCaptureUtility PRIVATE d3d11 dxgi)
 target_compile_definitions(FoniasCaptureUtility PRIVATE FONIAS_VERSION=L"${PROJECT_VERSION}")
 target_link_libraries(FoniasCaptureUtility PRIVATE FoniasCapture comctl32 shell32 gdi32 dwmapi msimg32 windowscodecs winhttp bcrypt runtimeobject)
 

@@ -34,6 +34,10 @@ The interface defaults to **English**. **Português (Brasil)**, **Español**, an
 
 Start your camera in **Overview**. Select **Fullscreen**, double-click the preview, or press **F11**. Move the mouse to reveal the playback controls. Use **Exit fullscreen**, **Esc**, **F11**, or a double-click to return to the window.
 
+**For console gaming**, choose the output in **Video sources** and pick a resolution and frame rate that match the HDMI signal. For example, with an HD60 X, try **1920 × 1080 at 120 fps** for games running at 120 Hz or **2560 × 1440 at 60 fps** for 60 Hz games. Check the live input mode in **Overview**. A 4K30 input provides at most 30 distinct frames per second.
+
+The preview follows incoming frames and uses Direct3D 11 for color conversion and scaling. If the GPU is busy, the preview skips older frames to stay current. Software rendering is available automatically if GPU rendering fails. The capture card, USB connection, and display still contribute to delay. For the lowest gameplay latency, use the card's HDMI passthrough to a display.
+
 Select **Listen** to hear the live camera through your default Windows playback device. If the app cannot match your capture card by name, choose its **Audio input** in Overview. Use the slider or **Mute** in either view. In fullscreen, the mouse wheel and **↑ / ↓** adjust the volume, and **M** toggles mute.
 
 Monitoring follows the selected output and starts muted. The app remembers the audio input, volume, and mute setting for each camera. Choose the audio device separately in OBS or Meet.
@@ -52,7 +56,7 @@ The app checks GitHub for updates at startup. You can also select **Settings →
 
 ## Build from source
 
-Use CMake 3.24 or later, Visual Studio with the Desktop development with C++ workload, and a Windows SDK. In a Visual Studio developer shell:
+Use CMake 3.24 or later, Visual Studio with the Desktop development with C++ workload, and a Windows SDK with the FXC shader compiler. Run these commands in a Visual Studio developer shell.
 
 ```powershell
 cmake -S . -B build -A x64

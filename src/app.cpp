@@ -1,5 +1,6 @@
 #include "capture.h"
 #include "audio.h"
+#include "preview.h"
 #include "workspace_theme.h"
 #include "setup_session.h"
 #include "update.h"
@@ -30,7 +31,8 @@ constexpr UINT TrayIconId = 1;
 enum ControlId { AddCamera = 101, Refresh, Setup, RunFeed, SourceChoice, ResolutionChoice, RateChoice, FormatChoice,
     Rename, TogglePreview, ToggleStartup, NavOverview = 113, NavSources, NavCameras, NavSettings,
     ToggleTray, TrayOpen, TrayExit, LanguageChoice, PreviousOutputs = 122, NextOutputs,
-    CheckUpdate, Fullscreen, AudioChoice, ToggleMute, Volume, OutputButton = 200, RemoveButton = 230 };
+    CheckUpdate, Fullscreen, AudioChoice, ToggleMute, Volume, PlayerBackground, AudioNotice,
+    OutputButton = 200, RemoveButton = 230 };
 enum Font { Title, Heading, Body, Small, Strong, ChineseBody };
 enum class Page { Overview, Sources, Cameras, Settings };
 
@@ -297,6 +299,9 @@ private:
     CaptureStatus Status(const Feed& feed) const;
     void Tick();
     void TickPreview();
+    HANDLE PreviewEvent() const;
+    void LayoutVideo();
+    void UpdateOverlay();
     void ReleasePreview();
     void UpdateControls();
     void DrawTextLine(HDC dc, RECT rect, Font font, const std::wstring& text, COLORREF color, UINT align = DT_LEFT) const;
@@ -369,7 +374,10 @@ private:
     bool showPreview_{PreviewEnabled()};
     bool keepInTray_{KeepInTray()};
     bool trayIconVisible_{};
-    bool previewTimer_{};
+    PreviewRenderer renderer_;
+    HWND videoWindow_{}, playerBackground_{}, audioNotice_{};
+    bool gpuActive_{};
+    ULONGLONG retryRendererAt_{};
     Page page_{Page::Overview};
 };
 
@@ -404,7 +412,17 @@ bool App::Create(int show) {
 
 int App::Run() {
     MSG message{};
-    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+    for (;;) {
+        // Wake for newly published frames, even at 120 Hz. Drain pending input before rendering again.
+        if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            const HANDLE frame = PreviewEvent();
+            const DWORD result = MsgWaitForMultipleObjectsEx(frame ? 1 : 0, frame ? &frame : nullptr,
+                INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (result == WAIT_FAILED) return 1;
+            if (frame && result == WAIT_OBJECT_0) TickPreview();
+            continue;
+        }
+        if (message.message == WM_QUIT) break;
         if (message.message == WM_KEYDOWN && page_ == Page::Overview && !closing_) {
             const auto key = message.wParam;
             if (key == VK_F11 || (fullscreen_ && key == VK_ESCAPE)) {
@@ -582,8 +600,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         if (wparam == 2) {
             KillTimer(hwnd_, 2);
             if (!closing_) LoadDevices();
-        } else if (wparam == 3) TickPreview();
-        else Tick();
+        } else Tick();
         return 0;
     case WM_CLOSE:
         if (fullscreen_) ToggleFullscreen();
@@ -599,7 +616,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_DESTROY:
         RemoveTrayIcon();
         KillTimer(hwnd_, 1);
-        KillTimer(hwnd_, 3);
+        renderer_.Reset();
         PostQuitMessage(0);
         return 0;
     }
@@ -614,6 +631,16 @@ HWND App::Control(const wchar_t* type, const wchar_t* caption, DWORD style, int 
 void AddCombo(HWND combo, const std::wstring& text, LPARAM data = 0) {
     const auto item = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
     if (item >= 0) SendMessageW(combo, CB_SETITEMDATA, item, data);
+}
+
+// DXGI owns the surface. Leave mouse input (including double clicks) to the parent.
+LRESULT CALLBACK VideoProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR) {
+    switch (message) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ValidateRect(window, nullptr); return 0;
+    }
+    return DefSubclassProc(window, message, wparam, lparam);
 }
 
 void App::CreateControls() {
@@ -650,6 +677,13 @@ void App::CreateControls() {
     SendMessageW(volume_, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100));
     SendMessageW(volume_, TBM_SETPAGESIZE, 0, 5);
     setup_ = Button(Tr(Msg::InstallCameras), Setup);
+    // The flip-model surface has its own HWND. Keep the GDI player controls above it.
+    playerBackground_ = Control(WC_STATICW, L"", SS_OWNERDRAW | WS_CLIPSIBLINGS | WS_DISABLED, PlayerBackground);
+    audioNotice_ = Control(WC_STATICW, L"", SS_OWNERDRAW | WS_CLIPSIBLINGS | WS_DISABLED, AudioNotice);
+    videoWindow_ = CreateWindowExW(0, WC_STATICW, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
+        0, 0, 0, 0, hwnd_, nullptr, instance_, nullptr);
+    SetWindowSubclass(videoWindow_, VideoProc, 1, 0);
+    SetWindowPos(videoWindow_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     MakeResources();
     for (const auto name : FormatNames) AddCombo(combos_[3], name);
     for (const auto name : LanguageNames) AddCombo(languagePicker_, name);
@@ -729,6 +763,7 @@ void App::Layout() {
         MoveWindow(muteButton_, left + S(13), y, S(102), S(38), TRUE);
         volumeLabel_ = {playerBar_.right - exitWidth - S(76), y, playerBar_.right - exitWidth - S(19), y + S(38)};
         MoveWindow(volume_, left + S(126), y + S(5), std::max(1, int(volumeLabel_.left) - left - S(126)), S(28), TRUE);
+        LayoutVideo();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
@@ -820,7 +855,31 @@ void App::Layout() {
         MoveWindow(setup_, edge - S(218), top + S(365), S(218), S(36), TRUE);
         MoveWindow(update_, edge - S(204), top + S(436), S(204), S(36), TRUE);
     }
+    LayoutVideo();
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::LayoutVideo() {
+    if (!videoWindow_) return;
+    if (page_ == Page::Overview) {
+        const auto& r = previewRect_;
+        MoveWindow(videoWindow_, r.left, r.top, r.right - r.left, r.bottom - r.top, FALSE);
+        MoveWindow(playerBackground_, playerBar_.left, playerBar_.top, playerBar_.right - playerBar_.left,
+            playerBar_.bottom - playerBar_.top, TRUE);
+        MoveWindow(audioNotice_, playerBar_.left, playerBar_.top - S(43), playerBar_.right - playerBar_.left, S(37), TRUE);
+    }
+    ShowWindow(videoWindow_, gpuActive_ && PreviewEvent() ? SW_SHOWNA : SW_HIDE);
+    UpdateOverlay();
+}
+
+void App::UpdateOverlay() {
+    const bool bar = fullscreen_ && controlsVisible_;
+    const bool warning = (bar || (!fullscreen_ && page_ == Page::Overview)) &&
+        (audioError_ || (fullscreen_ && !IsWindowEnabled(volume_)));
+    ShowWindow(playerBackground_, bar ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(audioNotice_, warning ? SW_SHOWNA : SW_HIDE);
+    if (bar) InvalidateRect(playerBackground_, nullptr, FALSE);
+    if (warning) InvalidateRect(audioNotice_, nullptr, FALSE);
 }
 
 void App::ToggleFullscreen() {
@@ -862,6 +921,7 @@ void App::ShowPlayerControls(bool show) {
     for (const auto control : {muteButton_, volume_, fullscreenButton_}) {
         ShowWindow(control, show ? SW_SHOWNA : SW_HIDE);
     }
+    UpdateOverlay();
     InvalidateRect(hwnd_, &playerBar_, FALSE);
 }
 
@@ -1106,6 +1166,7 @@ void App::UpdateMonitor() {
     const bool error = listen && FAILED(monitor_.Status());
     if (error != audioError_) {
         audioError_ = error;
+        UpdateOverlay();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
     SetCaption(muteButton_, Tr(muted ? Msg::Listen : Msg::Mute));
@@ -1122,6 +1183,7 @@ void App::SetMonitor(MonitorSettings settings) {
     }
     SendMessageW(volume_, TBM_SETPOS, TRUE, feed.monitor.volume);
     UpdateMonitor();
+    UpdateOverlay();
     InvalidateRect(hwnd_, &playerBar_, FALSE);
 }
 
@@ -1146,11 +1208,6 @@ void App::DrawPlayerControls(HDC dc) {
     const bool available = IsWindowEnabled(volume_);
     const auto value = available && !feeds_.empty() ? std::to_wstring(Selected().monitor.volume) + L"%" : L"—";
     DrawTextLine(dc, volumeLabel_, Strong, value, !available || Selected().monitor.muted ? Muted : Cyan, DT_CENTER);
-    if (audioError_ || (fullscreen_ && !available)) {
-        RECT message{playerBar_.left, playerBar_.top - S(43), playerBar_.right, playerBar_.top - S(6)};
-        Rounded(dc, message, S(9), Panel, Border);
-        DrawTextLine(dc, message, Small, Tr(audioError_ ? Msg::AudioFailed : Msg::ChooseAudio), Warning, DT_CENTER);
-    }
 }
 
 void App::DrawVolume(HDC dc) {
@@ -1630,8 +1687,7 @@ void App::StopFeed() {
     if (!SaveFeed(selected_, std::move(settings))) return;
     feed.resumePending = false;
     feed.route.SetSource(0);
-    feed.reader.Close();
-    preview_.clear();
+    ReleasePreview();
     const bool shared = std::ranges::any_of(feeds_, [&](const auto& other) {
         return other.get() != &feed && other->capture == feed.capture;
     });
@@ -1695,16 +1751,8 @@ void App::Tick() {
         sidebar = true;
         if (item.get() == &feed) redraw = true;
     }
-    const bool previewWanted = page_ == Page::Overview && (showPreview_ || fullscreen_) && !closing_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
-        Status(feed).state == CaptureState::Live;
-    if (previewWanted && !previewTimer_) previewTimer_ = SetTimer(hwnd_, 3, 33, nullptr) != 0;
-    if (!previewWanted && previewTimer_) {
-        KillTimer(hwnd_, 3);
-        previewTimer_ = false;
-        feed.reader.Close();
-    }
-    if (!previewWanted && !preview_.empty()) {
-        preview_.clear();
+    if ((!PreviewEvent() || Status(feed).state != CaptureState::Live) && (gpuActive_ || !preview_.empty())) {
+        ReleasePreview();
         redraw = true;
     }
     UpdateControls();
@@ -1714,11 +1762,30 @@ void App::Tick() {
     }
 }
 
+HANDLE App::PreviewEvent() const {
+    if (feeds_.empty() || page_ != Page::Overview || (!showPreview_ && !fullscreen_) ||
+        closing_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return nullptr;
+    const auto& feed = Selected();
+    return feed.capture ? feed.capture->FrameReady() : nullptr;
+}
+
 void App::TickPreview() {
-    if (feeds_.empty()) return;
-    auto& feed = Selected();
-    if (page_ != Page::Overview || (!showPreview_ && !fullscreen_) || closing_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) ||
-        Status(feed).state != CaptureState::Live || !feed.reader.Read(frame_)) return;
+    if (!PreviewEvent() || Status(Selected()).state != CaptureState::Live || !Selected().reader.Read(frame_)) return;
+    if (videoWindow_ && GetTickCount64() >= retryRendererAt_) {
+        const auto hr = renderer_.Present(videoWindow_, frame_);
+        if (SUCCEEDED(hr)) {
+            if (!gpuActive_) {
+                gpuActive_ = true;
+                preview_.clear();
+                ShowWindow(videoWindow_, SW_SHOWNA);
+            }
+            return;
+        }
+        renderer_.Reset();
+        gpuActive_ = false;
+        ShowWindow(videoWindow_, SW_HIDE);
+        retryRendererAt_ = GetTickCount64() + 10000;
+    }
     const int roomWidth = previewRect_.right - previewRect_.left - (fullscreen_ ? 0 : 4);
     const int roomHeight = previewRect_.bottom - previewRect_.top - (fullscreen_ ? 0 : 4);
     const auto [width, height] = frame_.size;
@@ -1730,6 +1797,11 @@ void App::TickPreview() {
 }
 
 void App::ReleasePreview() {
+    if (gpuActive_) {
+        ShowWindow(videoWindow_, SW_HIDE);
+        renderer_.Reset();
+        gpuActive_ = false;
+    }
     if (!feeds_.empty()) Selected().reader.Close();
     frame_ = {};
     std::vector<DWORD>().swap(preview_);
@@ -1786,6 +1858,19 @@ void App::DrawCombo(HWND hwnd, HDC dc) {
 
 void App::DrawControl(const DRAWITEMSTRUCT& item) {
     RECT rect = item.rcItem;
+    if (item.CtlID == PlayerBackground) {
+        Fill(item.hDC, rect, Panel);
+        const int saved = SaveDC(item.hDC);
+        OffsetViewportOrgEx(item.hDC, -playerBar_.left, -playerBar_.top, nullptr);
+        DrawPlayerControls(item.hDC);
+        RestoreDC(item.hDC, saved);
+        return;
+    }
+    if (item.CtlID == AudioNotice) {
+        Fill(item.hDC, rect, Panel);
+        DrawTextLine(item.hDC, rect, Small, Tr(audioError_ ? Msg::AudioFailed : Msg::ChooseAudio), Warning, DT_CENTER);
+        return;
+    }
     const bool selected = (item.itemState & ODS_SELECTED) != 0;
     const bool focused = (item.itemState & ODS_FOCUS) != 0;
     const bool enabled = (item.itemState & ODS_DISABLED) == 0;
@@ -1888,7 +1973,6 @@ void App::Paint() {
 void App::Render(HDC dc, RECT client) {
     if (fullscreen_) {
         DrawPreview(dc, feeds_.empty() ? CaptureStatus{} : Status(Selected()));
-        if (controlsVisible_) DrawPlayerControls(dc);
         return;
     }
     Fill(dc, client, Background);
@@ -2044,6 +2128,7 @@ std::wstring App::FeedDetail(const Feed& feed) const {
 }
 
 void App::DrawPreview(HDC dc, CaptureStatus status) {
+    if (gpuActive_) return;
     const RECT surface = previewRect_;
     if (fullscreen_) Fill(dc, surface, RGB(0, 0, 0));
     else Rounded(dc, surface, S(13), Preview, Preview);

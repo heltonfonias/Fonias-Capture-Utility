@@ -161,6 +161,11 @@ HRESULT ChooseMode(IMFSourceReader* reader, Profile profile) {
         if (FAILED(lastError)) lastError = reader->SetCurrentMediaType(VideoStream, nullptr, candidate.type.Get());
         if (FAILED(lastError)) continue;
 
+        // Preserve the driver's exact media type when the source already delivers progressive NV12.
+        if (candidate.nativeNv12 &&
+            MFGetAttributeUINT32(candidate.type.Get(), MF_MT_INTERLACE_MODE, MFVideoInterlace_Unknown) == MFVideoInterlace_Progressive &&
+            SUCCEEDED(reader->SetCurrentMediaType(VideoStream, nullptr, candidate.type.Get()))) return S_OK;
+
         ComPtr<IMFMediaType> output;
         lastError = MFCreateMediaType(&output);
         if (FAILED(lastError)) return lastError;
@@ -262,18 +267,20 @@ HRESULT EnumerateCaptureModes(const std::wstring& id, std::vector<VideoMode>& mo
     return S_OK;
 }
 
-Capture::Capture() : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+Capture::Capture() : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+    frameReady_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
 
 Capture::~Capture() {
     Stop();
     if (worker_.joinable()) worker_.join();
     if (stop_) CloseHandle(stop_);
+    if (frameReady_) CloseHandle(frameReady_);
 }
 
 HRESULT Capture::Start(const std::wstring& id, Profile profile) {
     if (id.empty() || !ValidProfile(profile)) return E_INVALIDARG;
     if (Active()) return HRESULT_FROM_WIN32(ERROR_BUSY);
-    if (!stop_) return E_OUTOFMEMORY;
+    if (!stop_ || !frameReady_) return E_OUTOFMEMORY;
     if (worker_.joinable()) worker_.join();
     if (!ResetEvent(stop_)) return HRESULT_FROM_WIN32(GetLastError());
     stopPending_ = false;
@@ -347,8 +354,9 @@ HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWri
     callback.Attach(new (std::nothrow) ReaderCallback());
     if (!callback || !callback->ready) return E_OUTOFMEMORY;
     attributes.Reset();
-    if (FAILED(result = MFCreateAttributes(&attributes, 3)) ||
+    if (FAILED(result = MFCreateAttributes(&attributes, 4)) ||
         FAILED(result = attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get())) ||
+        FAILED(result = attributes->SetUINT32(MF_LOW_LATENCY, TRUE)) ||
         FAILED(result = attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE)) ||
         FAILED(result = attributes->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE)) ||
         FAILED(result = MFCreateSourceReaderFromMediaSource(session.source.Get(), attributes.Get(), &session.reader)) ||
@@ -386,6 +394,8 @@ HRESULT Capture::CaptureDevice(const std::wstring& id, Profile profile, VideoWri
         fps_ = frameRate;
         error_ = S_OK;
         state_ = CaptureState::Live;
+        // Coalesce arrivals while the preview is busy. The reader always opens the latest complete frame.
+        SetEvent(frameReady_);
     }
     return S_OK;
 }
