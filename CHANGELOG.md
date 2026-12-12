@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0
+
+### Fullscreen preview
+
+- Choose **Fullscreen** on Overview, double-click the preview, or press F11. Move the mouse to reveal the controls. Return to the window with **Exit fullscreen**, Escape, F11, or a double-click.
+- Fullscreen uses the current monitor and preserves the video aspect ratio. Entering fullscreen also works when the windowed preview is hidden.
+
+### Capture card audio
+
+- Choose **Listen** to hear the selected live camera through the default Windows playback device. Use **Audio input** to pick the capture card manually if Windows lists it under a different name.
+- Adjust the volume slider or mute in either view. In fullscreen, use the mouse wheel or Up and Down keys for volume and M to mute or resume.
+- Monitoring starts muted. The app saves the chosen audio input, volume and mute setting for each virtual camera.
+
 ## 0.6.0
 
 ### Camera management

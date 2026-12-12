@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "audio.h"
 #include "workspace_theme.h"
 #include "setup_session.h"
 #include "update.h"
@@ -29,7 +30,7 @@ constexpr UINT TrayIconId = 1;
 enum ControlId { AddCamera = 101, Refresh, Setup, RunFeed, SourceChoice, ResolutionChoice, RateChoice, FormatChoice,
     Rename, TogglePreview, ToggleStartup, NavOverview = 113, NavSources, NavCameras, NavSettings,
     ToggleTray, TrayOpen, TrayExit, LanguageChoice, PreviousOutputs = 122, NextOutputs,
-    CheckUpdate, OutputButton = 200, RemoveButton = 230 };
+    CheckUpdate, Fullscreen, AudioChoice, ToggleMute, Volume, OutputButton = 200, RemoveButton = 230 };
 enum Font { Title, Heading, Body, Small, Strong, ChineseBody };
 enum class Page { Overview, Sources, Cameras, Settings };
 
@@ -55,11 +56,12 @@ std::wstring Display(Msg message, Args... args) {
 
 struct Feed {
     explicit Feed(Channel channel) : channel(channel), route(channel), reader(channel), saved(ReadCameraSettings(channel)),
-        name(ReadCameraName(channel)), resumePending(saved.enabled) {}
+        monitor(ReadMonitorSettings(channel)), name(ReadCameraName(channel)), resumePending(saved.enabled) {}
     Channel channel;
     OutputRoute route;
     VideoReader reader;
     CameraSettings saved;
+    MonitorSettings monitor;
     std::wstring name;
     std::shared_ptr<Capture> capture;
     HRESULT error{S_OK};
@@ -243,6 +245,7 @@ private:
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
     static LRESULT CALLBACK ComboProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR context);
+    static LRESULT CALLBACK VolumeProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR context);
     LRESULT Handle(UINT message, WPARAM wparam, LPARAM lparam);
     HWND Control(const wchar_t* type, const wchar_t* caption, DWORD style, int id);
     HWND Button(const wchar_t* caption, int id) { return Control(WC_BUTTONW, caption, BS_OWNERDRAW | WS_TABSTOP, id); }
@@ -250,6 +253,15 @@ private:
     void MakeResources();
     void ChangeLanguage();
     void Layout();
+    void ToggleFullscreen();
+    void ShowPlayerControls(bool show);
+    void RevealPlayerControls();
+    void LoadAudioChoice();
+    void UpdateMonitor();
+    void SetMonitor(MonitorSettings settings);
+    void ChangeVolume(int value);
+    void Mute();
+    void DrawPlayerControls(HDC dc);
     void LayoutOutputs(int left, int right, int top, int bottom, int footer, bool visible);
     void ShowPage(Page page);
     bool ShowSetup() const { return !Ready() && page_ != Page::Sources; }
@@ -289,6 +301,7 @@ private:
     void UpdateControls();
     void DrawTextLine(HDC dc, RECT rect, Font font, const std::wstring& text, COLORREF color, UINT align = DT_LEFT) const;
     void DrawCombo(HWND hwnd, HDC dc);
+    void DrawVolume(HDC dc);
     void DrawControl(const DRAWITEMSTRUCT& item);
     void Paint();
     void Render(HDC dc, RECT client);
@@ -306,6 +319,17 @@ private:
     HWND rename_{}, previewToggle_{}, startupToggle_{}, trayToggle_{}, languagePicker_{};
     HWND previousOutputs_{}, nextOutputs_{};
     HWND update_{};
+    HWND fullscreenButton_{}, audioChoice_{}, muteButton_{}, volume_{};
+    AudioMonitor monitor_;
+    std::vector<Device> audioInputs_;
+    std::wstring matchedAudio_;
+    bool audioError_{};
+    bool fullscreen_{}, controlsVisible_{};
+    WINDOWPLACEMENT placement_{sizeof(WINDOWPLACEMENT)};
+    LONG_PTR windowStyle_{};
+    RECT playerBar_{}, volumeLabel_{};
+    ULONGLONG controlsUntil_{};
+    POINT lastMouse_{};
     std::array<HWND, MaxCameraCount> outputButtons_{}, removeButtons_{};
     std::array<HWND, 4> combos_{}, labels_{};
     std::array<HWND, std::size(Pages)> navigation_{};
@@ -355,6 +379,7 @@ App::~App() {
 
 bool App::Create(int show) {
     WNDCLASSEXW window{};
+    window.style = CS_DBLCLKS;
     window.cbSize = sizeof(window);
     window.lpfnWndProc = WindowProc;
     window.hInstance = instance_;
@@ -380,6 +405,34 @@ bool App::Create(int show) {
 int App::Run() {
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == WM_KEYDOWN && page_ == Page::Overview && !closing_) {
+            const auto key = message.wParam;
+            if (key == VK_F11 || (fullscreen_ && key == VK_ESCAPE)) {
+                if (!(message.lParam & (1LL << 30))) ToggleFullscreen();
+                continue;
+            }
+            if (fullscreen_) {
+                RevealPlayerControls();
+                if (key == 'M') {
+                    if (!(message.lParam & (1LL << 30))) Mute();
+                    continue;
+                }
+                if (!feeds_.empty() && (key == VK_UP || key == VK_DOWN)) {
+                    ChangeVolume(Selected().monitor.volume + (key == VK_UP ? 5 : -5));
+                    continue;
+                }
+            }
+        }
+        if (fullscreen_ && message.message == WM_MOUSEMOVE &&
+            (lastMouse_.x != message.pt.x || lastMouse_.y != message.pt.y)) {
+            lastMouse_ = message.pt;
+            RevealPlayerControls();
+        }
+        if (fullscreen_ && message.message == WM_MOUSEWHEEL && !feeds_.empty()) {
+            RevealPlayerControls();
+            ChangeVolume(Selected().monitor.volume + (GET_WHEEL_DELTA_WPARAM(message.wParam) > 0 ? 5 : -5));
+            continue;
+        }
         if (IsDialogMessageW(hwnd_, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
@@ -421,6 +474,28 @@ LRESULT CALLBACK App::ComboProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM l
     return result;
 }
 
+LRESULT CALLBACK App::VolumeProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR context) {
+    auto& app = *reinterpret_cast<App*>(context);
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(hwnd, &paint);
+        app.DrawVolume(dc);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    if (message == WM_PRINTCLIENT) {
+        app.DrawVolume(reinterpret_cast<HDC>(wparam));
+        return 0;
+    }
+    const auto result = DefSubclassProc(hwnd, message, wparam, lparam);
+    if (message == WM_ENABLE || message == WM_SETFOCUS || message == WM_KILLFOCUS ||
+        message == TBM_SETPOS || message == WM_KEYDOWN || (message == WM_MOUSEMOVE && (wparam & MK_LBUTTON))) {
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    return result;
+}
+
 LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
     if (taskbarCreated_ && message == taskbarCreated_) {
         trayIconVisible_ = false;
@@ -445,6 +520,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     case WM_GETMINMAXINFO: {
+        if (fullscreen_) break;
         RECT client{0, 0, S(960), S(640)};
         AdjustWindowRectExForDpi(&client, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi_);
         auto& size = reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize;
@@ -452,6 +528,30 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     case WM_SIZE: if (wparam != SIZE_MINIMIZED && add_) Layout(); return 0;
+    case WM_LBUTTONDBLCLK: {
+        const POINT point{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
+        if (page_ == Page::Overview && PtInRect(&previewRect_, point) &&
+            !(fullscreen_ && controlsVisible_ && PtInRect(&playerBar_, point))) ToggleFullscreen();
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        if (fullscreen_) RevealPlayerControls();
+        return 0;
+    case WM_HSCROLL:
+        if (reinterpret_cast<HWND>(lparam) == volume_) {
+            if (fullscreen_) RevealPlayerControls();
+            ChangeVolume(static_cast<int>(SendMessageW(volume_, TBM_GETPOS, 0, 0)));
+        }
+        return 0;
+    case WM_DISPLAYCHANGE:
+        if (fullscreen_) {
+            MONITORINFO screen{sizeof(screen)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &screen)) {
+                const auto& r = screen.rcMonitor;
+                SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+            }
+        }
+        return 0;
     case WM_DEVICECHANGE:
         if (wparam == DBT_DEVNODES_CHANGED) SetTimer(hwnd_, 2, 700, nullptr);
         return 0;
@@ -486,6 +586,7 @@ LRESULT App::Handle(UINT message, WPARAM wparam, LPARAM lparam) {
         else Tick();
         return 0;
     case WM_CLOSE:
+        if (fullscreen_) ToggleFullscreen();
         if (!closing_ && keepInTray_ && AddTrayIcon()) {
             ShowWindow(hwnd_, SW_HIDE);
             ReleasePreview();
@@ -540,6 +641,14 @@ void App::CreateControls() {
     action_ = Button(Tr(Msg::StartCamera), RunFeed);
     rename_ = Button(Tr(Msg::Rename), Rename);
     update_ = Button(Tr(Msg::CheckUpdates), CheckUpdate);
+    fullscreenButton_ = Button(Tr(Msg::Fullscreen), Fullscreen);
+    audioChoice_ = Control(WC_COMBOBOXW, L"", comboStyle, AudioChoice);
+    SetWindowSubclass(audioChoice_, ComboProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    muteButton_ = Button(Tr(Msg::Listen), ToggleMute);
+    volume_ = Control(TRACKBAR_CLASSW, Tr(Msg::Volume), TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, Volume);
+    SetWindowSubclass(volume_, VolumeProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    SendMessageW(volume_, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100));
+    SendMessageW(volume_, TBM_SETPAGESIZE, 0, 5);
     setup_ = Button(Tr(Msg::InstallCameras), Setup);
     MakeResources();
     for (const auto name : FormatNames) AddCombo(combos_[3], name);
@@ -566,6 +675,10 @@ void App::MakeResources() {
     SendMessageW(languagePicker_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
     SendMessageW(languagePicker_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(37));
     SendMessageW(languagePicker_, CB_SETITEMHEIGHT, 0, S(36));
+    SendMessageW(audioChoice_, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[Body]), TRUE);
+    SendMessageW(audioChoice_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(37));
+    SendMessageW(audioChoice_, CB_SETITEMHEIGHT, 0, S(35));
+    SendMessageW(audioChoice_, CB_SETDROPPEDWIDTH, S(420), 0);
 }
 
 void App::ChangeLanguage() {
@@ -587,6 +700,8 @@ void App::ChangeLanguage() {
     SetCaption(rename_, Tr(Msg::Rename));
     SetCaption(previousOutputs_, Tr(Msg::Previous));
     SetCaption(nextOutputs_, Tr(Msg::Next));
+    SetCaption(fullscreenButton_, Tr(Msg::Fullscreen));
+    SetCaption(volume_, Tr(Msg::Volume));
     UpdateReleaseButton();
     SetCaption(startupToggle_, Tr(StartWithWindows() ? Msg::On : Msg::Off));
     SetCaption(trayToggle_, Tr(keepInTray_ ? Msg::On : Msg::Off));
@@ -603,6 +718,20 @@ void App::ChangeLanguage() {
 void App::Layout() {
     RECT client{};
     GetClientRect(hwnd_, &client);
+    if (fullscreen_) {
+        previewRect_ = client;
+        const int width = std::min<int>(S(630), client.right - S(20));
+        const int left = (client.right - width) / 2;
+        playerBar_ = {left, client.bottom - S(88), left + width, client.bottom - S(24)};
+        const int y = playerBar_.top + S(13);
+        const int exitWidth = std::min(width / 3, S(208));
+        MoveWindow(fullscreenButton_, playerBar_.right - S(13) - exitWidth, y, exitWidth, S(38), TRUE);
+        MoveWindow(muteButton_, left + S(13), y, S(102), S(38), TRUE);
+        volumeLabel_ = {playerBar_.right - exitWidth - S(76), y, playerBar_.right - exitWidth - S(19), y + S(38)};
+        MoveWindow(volume_, left + S(126), y + S(5), std::max(1, int(volumeLabel_.left) - left - S(126)), S(28), TRUE);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     const int top = S(132), bottom = client.bottom - S(65);
     side_ = {0, 0, S(248), client.bottom};
     main_ = {side_.right + S(34), top, client.right - S(29), bottom};
@@ -610,6 +739,7 @@ void App::Layout() {
     primary_ = {main_.left, top, main_.right - rightWidth - S(17), bottom};
     secondary_ = {main_.right - rightWidth, top, main_.right, bottom};
     for (int i = 0; i < std::ssize(navigation_); ++i) {
+        ShowWindow(navigation_[i], SW_SHOWNA);
         MoveWindow(navigation_[i], S(16), S(121 + i * 58), side_.right - S(32), S(48), TRUE);
     }
 
@@ -627,6 +757,10 @@ void App::Layout() {
     visible(languagePicker_, settings);
     visible(update_, settings);
     visible(previewToggle_, overview || settings);
+    visible(audioChoice_, overview);
+    visible(fullscreenButton_, overview);
+    visible(muteButton_, overview);
+    visible(volume_, overview);
     visible(action_, hasFeed && (overview || cameras));
     visible(setup_, ShowSetup());
     for (unsigned i = 0; i < combos_.size(); ++i) {
@@ -642,10 +776,18 @@ void App::Layout() {
         S(overview ? 137 : 146), overview || sources);
     if (!hasFeed && !cameras) MoveWindow(add_, outputLeft, outputEnd_ + S(36), outputRight - outputLeft, S(37), TRUE);
     if (overview) {
-        previewRect_ = {left, top + S(65), right, bottom - S(84)};
+        previewRect_ = {left, top + S(65), right, bottom - S(182)};
         MoveWindow(previewToggle_, right - S(131), top + S(18), S(131), S(31), TRUE);
-        MoveWindow(labels_[0], left, bottom - S(60), S(120), S(40), TRUE);
-        MoveWindow(combos_[0], left + S(122), bottom - S(64), right - left - S(122), S(235), TRUE);
+        MoveWindow(labels_[0], left, bottom - S(102), S(120), S(28), TRUE);
+        MoveWindow(combos_[0], left + S(122), bottom - S(113), right - left - S(122), S(235), TRUE);
+        MoveWindow(audioChoice_, left + S(122), bottom - S(64), right - left - S(122), S(235), TRUE);
+        playerBar_ = {left, bottom - S(173), right, bottom - S(121)};
+        const int y = playerBar_.top + S(7);
+        const int fullWidth = std::min((right - left) / 3, S(138));
+        MoveWindow(muteButton_, left, y, S(100), S(36), TRUE);
+        MoveWindow(fullscreenButton_, right - fullWidth, y, fullWidth, S(36), TRUE);
+        volumeLabel_ = {right - fullWidth - S(63), y, right - fullWidth - S(6), y + S(36)};
+        MoveWindow(volume_, left + S(108), y + S(4), volumeLabel_.left - left - S(108), S(28), TRUE);
     }
     if (sources) {
         primary_.bottom = std::min(bottom, top + S(365));
@@ -679,6 +821,53 @@ void App::Layout() {
         MoveWindow(update_, edge - S(204), top + S(436), S(204), S(36), TRUE);
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::ToggleFullscreen() {
+    if (fullscreen_) {
+        fullscreen_ = false;
+        controlsVisible_ = false;
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, windowStyle_);
+        SetWindowPlacement(hwnd_, &placement_);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        SetCaption(fullscreenButton_, Tr(Msg::Fullscreen));
+        Layout();
+        SetFocus(fullscreenButton_);
+        if (!showPreview_) ReleasePreview();
+        return;
+    }
+    if (page_ != Page::Overview || feeds_.empty() || closing_) return;
+    MONITORINFO screen{sizeof(screen)};
+    if (!GetWindowPlacement(hwnd_, &placement_) ||
+        !GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &screen)) return;
+    if (IsZoomed(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    windowStyle_ = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+    fullscreen_ = true;
+    for (HWND child = GetWindow(hwnd_, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        ShowWindow(child, SW_HIDE);
+    }
+    SetWindowLongPtrW(hwnd_, GWL_STYLE, (windowStyle_ & ~LONG_PTR(WS_OVERLAPPEDWINDOW)) | WS_POPUP);
+    const auto& r = screen.rcMonitor;
+    SetWindowPos(hwnd_, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+    SetCaption(fullscreenButton_, Tr(Msg::ExitFullscreen));
+    Layout();
+    SetFocus(hwnd_);
+    RevealPlayerControls();
+}
+
+void App::ShowPlayerControls(bool show) {
+    if (controlsVisible_ == show) return;
+    controlsVisible_ = show;
+    if (!show && GetForegroundWindow() == hwnd_) SetFocus(hwnd_);
+    for (const auto control : {muteButton_, volume_, fullscreenButton_}) {
+        ShowWindow(control, show ? SW_SHOWNA : SW_HIDE);
+    }
+    InvalidateRect(hwnd_, &playerBar_, FALSE);
+}
+
+void App::RevealPlayerControls() {
+    controlsUntil_ = GetTickCount64() + 2700;
+    ShowPlayerControls(true);
 }
 
 void App::LayoutOutputs(int left, int right, int top, int bottom, int footer, bool visible) {
@@ -859,6 +1048,7 @@ void App::UpdateRegistrationControls() {
 }
 
 void App::LoadDevices() {
+    audioInputs_ = AudioInputs();
     lastDeviceCheck_ = GetTickCount64();
     std::vector<Device> found;
     enumeration_ = EnumerateDevices(found);
@@ -875,7 +1065,112 @@ void App::LoadDevices() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void App::LoadAudioChoice() {
+    const auto device = feeds_.empty() ? devices_.end() :
+        std::ranges::find(devices_, Selected().saved.input, &Device::id);
+    matchedAudio_ = device == devices_.end() ? L"" : MatchedAudioInput(audioInputs_, device->name);
+    SendMessageW(audioChoice_, CB_RESETCONTENT, 0, 0);
+    const auto match = std::ranges::find(audioInputs_, matchedAudio_, &Device::id);
+    AddCombo(audioChoice_, match == audioInputs_.end() ? Tr(Msg::ChooseAudio) :
+        Display(Msg::AutomaticAudio, match->name.substr(0, 220).c_str()));
+    const auto settings = feeds_.empty() ? MonitorSettings{} : Selected().monitor;
+    unsigned selected = 0;
+    for (unsigned i = 0; i < audioInputs_.size(); ++i) {
+        const auto& input = audioInputs_[i];
+        auto name = input.name;
+        if (std::ranges::count(audioInputs_, name, &Device::name) > 1) {
+            const auto ordinal = std::count_if(audioInputs_.begin(), audioInputs_.begin() + i,
+                [&](const Device& other) { return other.name == name; });
+            name += L" (" + std::to_wstring(ordinal + 1) + L")";
+        }
+        AddCombo(audioChoice_, name);
+        if (input.id == settings.endpoint) selected = i + 1;
+    }
+    if (!settings.endpoint.empty() && !selected) {
+        AddCombo(audioChoice_, Tr(Msg::SavedDisconnected));
+        selected = static_cast<unsigned>(audioInputs_.size()) + 1;
+    }
+    SendMessageW(audioChoice_, CB_SETCURSEL, selected, 0);
+    SendMessageW(volume_, TBM_SETPOS, TRUE, settings.volume);
+    EnableWindow(audioChoice_, !feeds_.empty());
+    UpdateMonitor();
+}
+
+void App::UpdateMonitor() {
+    const auto* feed = feeds_.empty() ? nullptr : &Selected();
+    const auto& endpoint = feed && !feed->monitor.endpoint.empty() ? feed->monitor.endpoint : matchedAudio_;
+    const bool available = feed && !endpoint.empty() && !closing_;
+    const bool muted = !feed || feed->monitor.muted;
+    const bool listen = available && !muted && Status(*feed).state == CaptureState::Live;
+    monitor_.Listen(listen ? endpoint : L"", listen ? feed->monitor.volume : 0);
+    const bool error = listen && FAILED(monitor_.Status());
+    if (error != audioError_) {
+        audioError_ = error;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    SetCaption(muteButton_, Tr(muted ? Msg::Listen : Msg::Mute));
+    EnableWindow(muteButton_, available);
+    EnableWindow(volume_, available);
+}
+
+void App::SetMonitor(MonitorSettings settings) {
+    auto& feed = Selected();
+    if (FAILED(SaveMonitorSettings(feed.channel, settings))) {
+        MessageBoxW(hwnd_, Tr(Msg::SettingsSaveError), ProductName, MB_OK | MB_ICONWARNING);
+    } else {
+        feed.monitor = std::move(settings);
+    }
+    SendMessageW(volume_, TBM_SETPOS, TRUE, feed.monitor.volume);
+    UpdateMonitor();
+    InvalidateRect(hwnd_, &playerBar_, FALSE);
+}
+
+void App::ChangeVolume(int value) {
+    if (feeds_.empty() || !IsWindowEnabled(volume_)) return;
+    auto settings = Selected().monitor;
+    settings.volume = std::clamp(value, 0, 100);
+    settings.muted = !settings.volume;
+    SetMonitor(std::move(settings));
+}
+
+void App::Mute() {
+    if (feeds_.empty() || !IsWindowEnabled(muteButton_)) return;
+    auto settings = Selected().monitor;
+    settings.muted = !settings.muted;
+    if (!settings.muted && settings.volume == 0) settings.volume = 50;
+    SetMonitor(std::move(settings));
+}
+
+void App::DrawPlayerControls(HDC dc) {
+    if (fullscreen_) Rounded(dc, playerBar_, S(18), Panel, Border);
+    const bool available = IsWindowEnabled(volume_);
+    const auto value = available && !feeds_.empty() ? std::to_wstring(Selected().monitor.volume) + L"%" : L"—";
+    DrawTextLine(dc, volumeLabel_, Strong, value, !available || Selected().monitor.muted ? Muted : Cyan, DT_CENTER);
+    if (audioError_ || (fullscreen_ && !available)) {
+        RECT message{playerBar_.left, playerBar_.top - S(43), playerBar_.right, playerBar_.top - S(6)};
+        Rounded(dc, message, S(9), Panel, Border);
+        DrawTextLine(dc, message, Small, Tr(audioError_ ? Msg::AudioFailed : Msg::ChooseAudio), Warning, DT_CENTER);
+    }
+}
+
+void App::DrawVolume(HDC dc) {
+    RECT bounds{}, thumb{};
+    GetClientRect(volume_, &bounds);
+    SendMessageW(volume_, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+    const int x = (thumb.left + thumb.right) / 2;
+    const int y = bounds.bottom / 2;
+    const bool enabled = IsWindowEnabled(volume_);
+    const bool playing = enabled && !feeds_.empty() && !Selected().monitor.muted;
+    const auto accent = playing ? Cyan : Muted;
+    Fill(dc, bounds, Panel);
+    Rounded(dc, {S(5), y - S(2), bounds.right - S(5), y + S(2)}, S(4), Border, Border);
+    if (enabled && x > S(5)) Rounded(dc, {S(5), y - S(2), x, y + S(2)}, S(4), accent, accent);
+    Dot(dc, x - S(6), y - S(6), S(12), enabled ? Foreground : Border);
+    if (GetFocus() == volume_) DrawFocusRect(dc, &bounds);
+}
+
 void App::LoadSourceChoice() {
+    LoadAudioChoice();
     auto input = combos_[0];
     SendMessageW(input, CB_RESETCONTENT, 0, 0);
     if (feeds_.empty()) {
@@ -1027,7 +1322,12 @@ void App::SaveChoice(int id) {
     if (id == SourceChoice) {
         const auto index = SendMessageW(combos_[0], CB_GETITEMDATA, item, 0);
         settings.input = index > 0 && static_cast<size_t>(index) <= devices_.size() ? devices_[index - 1].id : L"";
+        const bool changed = settings.input != feed.saved.input;
         if (SaveFeed(selected_, std::move(settings))) {
+            if (changed) {
+                SetMonitor({L"", feed.monitor.volume, true});
+                LoadAudioChoice();
+            }
             const auto* modes = ModesFor(feed.saved.input);
             SaveModes(feed.channel, modes ? modes->modes : std::vector<VideoMode>{});
             LoadModeChoices();
@@ -1054,9 +1354,26 @@ void App::SaveChoice(int id) {
 
 void App::Command(int id, int event) {
     if (closing_) return;
+    if (id == AudioChoice && event == CBN_SELCHANGE && !feeds_.empty()) {
+        const auto item = SendMessageW(audioChoice_, CB_GETCURSEL, 0, 0);
+        if (item < 0 || static_cast<size_t>(item) > audioInputs_.size()) return;
+        auto settings = Selected().monitor;
+        settings.endpoint = item ? audioInputs_[item - 1].id : L"";
+        SetMonitor(std::move(settings));
+        LoadAudioChoice();
+        return;
+    }
     if (id == LanguageChoice && event == CBN_SELCHANGE) ChangeLanguage();
     if (id >= SourceChoice && id <= FormatChoice && event == CBN_SELCHANGE) SaveChoice(id);
     if (event != BN_CLICKED) return;
+    if (id == Fullscreen) {
+        ToggleFullscreen();
+        return;
+    }
+    if (id == ToggleMute) {
+        Mute();
+        return;
+    }
     if (id >= OutputButton && id < OutputButton + MaxCameraCount) {
         if (page_ != Page::Settings) SelectFeed(id - OutputButton);
         return;
@@ -1231,7 +1548,7 @@ void App::PollUpdates() {
         UpdateReleaseButton();
         if (!closing_) MessageBoxW(hwnd_, Tr(updateStatus_), Tr(Msg::SoftwareUpdates), MB_OK | MB_ICONWARNING);
     }
-    if (offerUpdate_ && !closing_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
+    if (offerUpdate_ && !closing_ && !fullscreen_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
         IsWindowEnabled(hwnd_) && !setupOperation_.valid()) ShowRelease();
 }
 
@@ -1329,6 +1646,12 @@ CaptureStatus App::Status(const Feed& feed) const {
 void App::Tick() {
     PollUpdates();
     if (!IsWindow(hwnd_)) return;
+    if (fullscreen_ && controlsVisible_ && GetTickCount64() >= controlsUntil_ && !GetCapture()) {
+        POINT mouse{};
+        GetCursorPos(&mouse);
+        ScreenToClient(hwnd_, &mouse);
+        if (!PtInRect(&playerBar_, mouse)) ShowPlayerControls(false);
+    }
     if (GetTickCount64() - lastRegistryCheck_ >= 750) {
         lastRegistryCheck_ = GetTickCount64();
         if (!closing_) RefreshRegistration();
@@ -1360,6 +1683,7 @@ void App::Tick() {
             if (feeds_[channel]->resumePending) StartFeed(channel, true);
         }
     }
+    UpdateMonitor();
     if (feeds_.empty()) return;
     auto& feed = Selected();
     bool redraw = false;
@@ -1371,7 +1695,7 @@ void App::Tick() {
         sidebar = true;
         if (item.get() == &feed) redraw = true;
     }
-    const bool previewWanted = page_ == Page::Overview && showPreview_ && !closing_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
+    const bool previewWanted = page_ == Page::Overview && (showPreview_ || fullscreen_) && !closing_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
         Status(feed).state == CaptureState::Live;
     if (previewWanted && !previewTimer_) previewTimer_ = SetTimer(hwnd_, 3, 33, nullptr) != 0;
     if (!previewWanted && previewTimer_) {
@@ -1384,7 +1708,7 @@ void App::Tick() {
         redraw = true;
     }
     UpdateControls();
-    if (redraw && !IsIconic(hwnd_)) InvalidateRect(hwnd_, &main_, FALSE);
+    if (redraw && !IsIconic(hwnd_)) InvalidateRect(hwnd_, fullscreen_ ? &previewRect_ : &main_, FALSE);
     if (sidebar) {
         for (const auto button : outputButtons_) if (IsWindowVisible(button)) InvalidateRect(button, nullptr, FALSE);
     }
@@ -1393,10 +1717,10 @@ void App::Tick() {
 void App::TickPreview() {
     if (feeds_.empty()) return;
     auto& feed = Selected();
-    if (page_ != Page::Overview || !showPreview_ || closing_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) ||
+    if (page_ != Page::Overview || (!showPreview_ && !fullscreen_) || closing_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) ||
         Status(feed).state != CaptureState::Live || !feed.reader.Read(frame_)) return;
-    const int roomWidth = previewRect_.right - previewRect_.left - 4;
-    const int roomHeight = previewRect_.bottom - previewRect_.top - 4;
+    const int roomWidth = previewRect_.right - previewRect_.left - (fullscreen_ ? 0 : 4);
+    const int roomHeight = previewRect_.bottom - previewRect_.top - (fullscreen_ ? 0 : 4);
     const auto [width, height] = frame_.size;
     const double fit = std::min({1.0, double(roomWidth) / width, double(roomHeight) / height});
     if (fit <= 0.0) return;
@@ -1412,6 +1736,7 @@ void App::ReleasePreview() {
 }
 
 void App::UpdateControls() {
+    EnableWindow(fullscreenButton_, fullscreen_ || (!closing_ && !feeds_.empty()));
     if (feeds_.empty()) {
         for (auto combo : combos_) EnableWindow(combo, FALSE);
         EnableWindow(action_, FALSE);
@@ -1561,6 +1886,11 @@ void App::Paint() {
 }
 
 void App::Render(HDC dc, RECT client) {
+    if (fullscreen_) {
+        DrawPreview(dc, feeds_.empty() ? CaptureStatus{} : Status(Selected()));
+        if (controlsVisible_) DrawPlayerControls(dc);
+        return;
+    }
     Fill(dc, client, Background);
     Fill(dc, side_, Sidebar);
     const RECT logo{S(10), S(18), side_.right - S(10), S(88)};
@@ -1584,6 +1914,9 @@ void App::RenderOverview(HDC dc) {
     DrawTextLine(dc, {primary_.left + S(21), primary_.top + S(14), primary_.right - S(164), primary_.top + S(52)},
         Heading, Tr(Msg::Preview), Foreground);
     DrawPreview(dc, feeds_.empty() ? CaptureStatus{} : Status(Selected()));
+    DrawPlayerControls(dc);
+    DrawTextLine(dc, {primary_.left + S(21), primary_.bottom - S(64), primary_.left + S(139), primary_.bottom - S(22)},
+        Body, Tr(Msg::AudioSource), Foreground);
     RenderOutput(dc, true);
     const int y = main_.bottom + S(16);
     brand_.Draw(dc, BRAND_LINK, {main_.left, y + S(4), main_.left + S(16), y + S(20)}, 175);
@@ -1712,8 +2045,9 @@ std::wstring App::FeedDetail(const Feed& feed) const {
 
 void App::DrawPreview(HDC dc, CaptureStatus status) {
     const RECT surface = previewRect_;
-    Rounded(dc, surface, S(13), Preview, Preview);
-    if (!showPreview_) {
+    if (fullscreen_) Fill(dc, surface, RGB(0, 0, 0));
+    else Rounded(dc, surface, S(13), Preview, Preview);
+    if (!showPreview_ && !fullscreen_) {
         DrawTextLine(dc, surface, Body, Tr(Msg::PreviewHidden), Muted, DT_CENTER);
         return;
     }
@@ -1737,9 +2071,14 @@ void App::DrawPreview(HDC dc, CaptureStatus status) {
     bitmap.bmiHeader.biCompression = BI_RGB;
     SetStretchBltMode(dc, HALFTONE);
     const int clip = SaveDC(dc);
-    IntersectClipRect(dc, surface.left + 1, surface.top + 1, surface.right - 1, surface.bottom - 1);
-    StretchDIBits(dc, (surface.left + surface.right - width) / 2, (surface.top + surface.bottom - height) / 2,
-        width, height, 0, 0, width, height, preview_.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY);
+    int displayWidth = width, displayHeight = height;
+    if (fullscreen_) {
+        const auto scale = std::min(double(surface.right) / width, double(surface.bottom) / height);
+        displayWidth = int(width * scale + 0.5);
+        displayHeight = int(height * scale + 0.5);
+    } else IntersectClipRect(dc, surface.left + 1, surface.top + 1, surface.right - 1, surface.bottom - 1);
+    StretchDIBits(dc, (surface.left + surface.right - displayWidth) / 2, (surface.top + surface.bottom - displayHeight) / 2,
+        displayWidth, displayHeight, 0, 0, width, height, preview_.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY);
     RestoreDC(dc, clip);
 }
 
@@ -1764,7 +2103,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     int result = 1;
     if (SUCCEEDED(media)) {
         MigrateStartupName();
-        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
         InitCommonControlsEx(&controls);
         {
             App app(instance);

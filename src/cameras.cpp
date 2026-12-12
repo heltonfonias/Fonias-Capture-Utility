@@ -151,6 +151,25 @@ Profile ReadProfile(Channel channel) {
     return ReadCameraSettings(channel).profile;
 }
 
+MonitorSettings ReadMonitorSettings(Channel channel) {
+    const auto data = ReadString(ValueName(channel, L"Monitor").c_str());
+    if (data.size() < 5 || (data[0] != L'0' && data[0] != L'1') || data[4] != L'|' ||
+        data.find_first_not_of(L"0123456789", 1) != 4) return {};
+    const int volume = _wtoi(data.c_str() + 1);
+    if (volume > 100) return {};
+    return {data.substr(5), volume, data[0] == L'1'};
+}
+
+HRESULT SaveMonitorSettings(Channel channel, const MonitorSettings& settings) {
+    if (settings.volume < 0 || settings.volume > 100) return E_INVALIDARG;
+    wchar_t prefix[6]{};
+    swprintf_s(prefix, L"%d%03d|", int(settings.muted), settings.volume);
+    const auto data = prefix + settings.endpoint;
+    // One registry write keeps the selected device, mute and volume consistent during a drag.
+    return SetPreference(ValueName(channel, L"Monitor"), REG_SZ, data.c_str(),
+        static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)), false);
+}
+
 HRESULT SaveCameraSettings(Channel channel, const CameraSettings& settings) {
     if (!ValidProfile(settings.profile) || settings.input.size() > 32768) return E_INVALIDARG;
     const StoredSettings stored{ConfigVersion, settings.profile, settings.enabled};

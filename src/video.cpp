@@ -306,6 +306,18 @@ void MakePreview(const Frame& frame, Size size, std::vector<DWORD>& pixels) {
     pixels.resize(size.width * size.height);
     const BYTE* input = frame.pixels.data();
     const BYTE* chroma = input + width * height;
+    if (size == frame.size) {
+        // At native resolution each NV12 chroma pair covers a 2 by 2 pixel block.
+        for (int y = 0; y < height; ++y) {
+            const auto uv = chroma + (y / 2) * width;
+            auto row = pixels.data() + y * width;
+            for (int x = 0; x < width; x += 2) {
+                row[x] = Rgb(*input++, uv + x, height >= 720);
+                row[x + 1] = Rgb(*input++, uv + x, height >= 720);
+            }
+        }
+        return;
+    }
     std::vector<Blend> horizontal(size.width), chromaHorizontal(size.width);
     for (int x = 0; x < size.width; ++x) {
         horizontal[x] = SampleAt(x, size.width, width);

@@ -30,6 +30,14 @@ The interface defaults to **English**. **Português (Brasil)**, **Español**, an
 
 **Closing the window keeps sharing by default.** Click the tray icon to reopen the window, or right-click it and choose **Exit** to stop sharing and fully close the utility. You can change this behavior in **Settings**. The preview pauses while the window is hidden.
 
+## Fullscreen and audio monitoring
+
+Start your camera in **Overview**. Select **Fullscreen**, double-click the preview, or press **F11**. Move the mouse to reveal the playback controls. Use **Exit fullscreen**, **Esc**, **F11**, or a double-click to return to the window.
+
+Select **Listen** to hear the live camera through your default Windows playback device. If the app cannot match your capture card by name, choose its **Audio input** in Overview. Use the slider or **Mute** in either view. In fullscreen, the mouse wheel and **↑ / ↓** adjust the volume, and **M** toggles mute.
+
+Monitoring follows the selected output and starts muted. The app remembers the audio input, volume, and mute setting for each camera. Choose the audio device separately in OBS or Meet.
+
 ## Software updates
 
 The app checks GitHub for updates at startup. You can also select **Settings → Check for updates**. When a new release is available, the prompt shows its changelog and offers **Update and restart**. Live feeds briefly stop during the update and saved camera settings carry over. Windows may ask for approval to update the camera driver. [Changelog](CHANGELOG.md)

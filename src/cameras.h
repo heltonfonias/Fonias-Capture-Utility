@@ -62,6 +62,15 @@ struct CameraSettings {
     bool enabled{};
 };
 
+struct MonitorSettings {
+    std::wstring endpoint;
+    int volume{50};
+    bool muted{true};
+};
+
+MonitorSettings ReadMonitorSettings(Channel channel);
+HRESULT SaveMonitorSettings(Channel channel, const MonitorSettings& settings);
+
 inline VideoMode ModeOf(Profile profile) { return {profile.size, profile.fps, profile.fpsDenominator}; }
 inline double FramesPerSecond(VideoMode mode) { return double(mode.numerator) / mode.denominator; }
 inline int64_t FrameInterval(VideoMode mode) { return 10'000'000LL * mode.denominator / mode.numerator; }

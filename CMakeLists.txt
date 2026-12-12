@@ -22,8 +22,8 @@ target_link_libraries(FoniasVideo PUBLIC advapi32 ole32)
 add_library(FoniasVirtualCamera SHARED src/filter.cpp src/filter.def)
 target_link_libraries(FoniasVirtualCamera PRIVATE FoniasVideo DirectShowBase)
 
-add_library(FoniasCapture STATIC src/capture.cpp)
-target_link_libraries(FoniasCapture PUBLIC FoniasVideo mfplat mf mfreadwrite mfuuid ole32)
+add_library(FoniasCapture STATIC src/capture.cpp src/audio.cpp)
+target_link_libraries(FoniasCapture PUBLIC FoniasVideo mfplat mf mfreadwrite mfuuid ole32 uuid)
 
 add_executable(FoniasCaptureUtility WIN32 src/app.cpp src/setup_session.cpp src/update.cpp src/workspace_theme.cpp src/app.manifest src/branding.rc src/workspace.rc)
 target_compile_definitions(FoniasCaptureUtility PRIVATE FONIAS_VERSION=L"${PROJECT_VERSION}")
